@@ -6,6 +6,9 @@ against their documented D-Bus shapes (no live daemon here). A skip-guarded smok
 hits a live daemon if one is reachable.
 """
 
+import asyncio
+import threading
+
 import pytest
 
 pytest.importorskip("jeepney")  # the `scan` extra
@@ -30,8 +33,10 @@ class _Reply:
 class _Conn:
     def __init__(self, reply=None):
         self._reply = reply
+        self.timeouts = []
 
-    def send_and_get_reply(self, msg):
+    def send_and_get_reply(self, msg, *, timeout=None):
+        self.timeouts.append(timeout)
         return self._reply
 
     def close(self):
@@ -39,15 +44,19 @@ class _Conn:
 
 
 class _SeqConn:
-    """A connection that answers successive calls from a list of replies."""
+    """A connection that answers successive calls from a list of replies. A
+    reply that is an exception is raised instead, as a call nobody answered is."""
 
     def __init__(self, replies):
         self._replies = list(replies)
         self.sent = []
 
-    def send_and_get_reply(self, msg):
+    def send_and_get_reply(self, msg, *, timeout=None):
         self.sent.append(msg)
-        return self._replies.pop(0)
+        reply = self._replies.pop(0)
+        if isinstance(reply, BaseException):
+            raise reply
+        return reply
 
     def close(self):
         pass
@@ -169,10 +178,11 @@ class TestIwdBackend:
             connected="aa:bb:cc:dd:ee:01",
         )
         assert scan._scan_iwd(None, "wlan0") == [
+            # Second BSS of the same network, not in the cache: the network's signal, no frequency.
+            # Both are at 100%, and -23 dBm is the stronger of the two readings.
+            scan.AccessPoint("Rupia-5GHz", "aa:bb:cc:dd:ee:02", None, -23, 100, "psk", False),
             # BSS known to the kernel cache: its own frequency and dBm; the associated one.
             scan.AccessPoint("Rupia-5GHz", "aa:bb:cc:dd:ee:01", 5180, -30, 100, "psk", True),
-            # Second BSS of the same network, not in the cache: the network's signal, no frequency.
-            scan.AccessPoint("Rupia-5GHz", "aa:bb:cc:dd:ee:02", None, -23, 100, "psk", False),
             # Network without BSS objects: as before.
             scan.AccessPoint("Redmi", None, None, -63, 74, "psk", False),
         ]
@@ -189,6 +199,13 @@ class TestIwdBackend:
         )
         second = scan._scan_iwd(None, None)[1]
         assert (second.bssid, second.frequency, second.signal_dbm) == ("aa:bb:cc:dd:ee:02", 2412, -23)
+
+    def test_request_scan_tolerates_a_daemon_that_does_not_answer(self, no_sleep):
+        # Best effort, like a refusal: the current view is what gets read. And if
+        # the daemon is not answering that either, that call is the one to raise.
+        conn = _SeqConn([TimeoutError()])
+        scan._iwd_request_scan(conn, "/iwd/0/4")
+        assert len(conn.sent) == 1
 
     def test_fresh_requests_a_scan_and_rereads_objects(self, monkeypatch):
         self._patch(monkeypatch)
@@ -287,9 +304,53 @@ class TestNetworkManagerBackend:
                                 "Frequency": ("u", 2412), "WpaFlags": ("u", 0), "RsnFlags": ("u", 0)}},
             kernel={"aa:bb:cc:dd:ee:ff": scan.KernelBss(2412, -67, "A")},
         )
+        # NetworkManager writes the address in capitals. It comes out in lower
+        # case, as from the other two backends: one access point is one string.
         assert scan._scan_networkmanager(None, None) == [
-            scan.AccessPoint("A", "AA:BB:CC:DD:EE:FF", 2412, -67, 50, "open", False),
+            scan.AccessPoint("A", "aa:bb:cc:dd:ee:ff", 2412, -67, 50, "open", False),
         ]
+
+    def test_a_wep_network_is_not_an_open_one(self, monkeypatch):
+        # WEP is in neither WpaFlags nor RsnFlags, only in the privacy bit of
+        # Flags, which was never read: a network that asks for a key was listed
+        # as one anybody could join.
+        self._patch(
+            monkeypatch,
+            devices=["/dev/wlan0"],
+            dev_props={"/dev/wlan0": {"DeviceType": ("u", 2), "Interface": ("s", "wlan0")}},
+            wireless_props={"/dev/wlan0": {"ActiveAccessPoint": ("o", "/")}},
+            ap_lists={"/dev/wlan0": ["/ap/wep", "/ap/open", "/ap/sae"]},
+            ap_props={
+                "/ap/wep": {"Ssid": ("ay", b"Vieja"), "Strength": ("y", 60), "Flags": ("u", 0x1),
+                            "WpaFlags": ("u", 0), "RsnFlags": ("u", 0)},
+                "/ap/open": {"Ssid": ("ay", b"Plaza"), "Strength": ("y", 50), "Flags": ("u", 0),
+                             "WpaFlags": ("u", 0), "RsnFlags": ("u", 0)},
+                "/ap/sae": {"Ssid": ("ay", b"Nueva"), "Strength": ("y", 40), "Flags": ("u", 0x1),
+                            "WpaFlags": ("u", 0), "RsnFlags": ("u", 0x8 | 0x80 | 0x400)},
+            },
+        )
+        found = {ap.ssid: ap.security for ap in scan._scan_networkmanager(None, None)}
+        assert found == {"Vieja": "wep", "Plaza": "open", "Nueva": "psk"}
+
+    def test_none_reads_the_first_wifi_device_and_only_that_one(self, monkeypatch):
+        # "None uses the first one", and it read every card and put the lists
+        # together, so with two cards each access point was there twice.
+        ap = {"Ssid": ("ay", b"Casa"), "HwAddress": ("s", "AA:BB:CC:00:00:03"),
+              "WpaFlags": ("u", 0), "RsnFlags": ("u", 0x100)}
+        self._patch(
+            monkeypatch,
+            devices=["/dev/eth0", "/dev/wlan0", "/dev/wlan1"],
+            dev_props={
+                "/dev/eth0": {"DeviceType": ("u", 1), "Interface": ("s", "eth0")},
+                "/dev/wlan0": {"DeviceType": ("u", 2), "Interface": ("s", "wlan0")},
+                "/dev/wlan1": {"DeviceType": ("u", 2), "Interface": ("s", "wlan1")},
+            },
+            wireless_props={},
+            ap_lists={"/dev/wlan0": ["/ap/0"], "/dev/wlan1": ["/ap/1"]},
+            ap_props={"/ap/0": {**ap, "Strength": ("y", 70)}, "/ap/1": {**ap, "Strength": ("y", 60)}},
+        )
+        assert [a.signal_percent for a in scan._scan_networkmanager(None, None)] == [70]
+        assert [a.signal_percent for a in scan._scan_networkmanager(None, "wlan1")] == [60]
 
     def test_device_without_interface_name(self, monkeypatch):
         self._patch(
@@ -302,7 +363,7 @@ class TestNetworkManagerBackend:
         )
         assert scan._scan_networkmanager(None, None) == []
 
-    def test_fresh_requests_a_scan_per_wifi_device(self, monkeypatch):
+    def test_fresh_requests_a_scan_of_the_wifi_device_it_reads(self, monkeypatch):
         self._patch(
             monkeypatch,
             devices=["/dev/wlan0", "/dev/eth0"],
@@ -409,6 +470,23 @@ class TestWpaSupplicantBackend:
         assert calls == ["/iface/0"]
         assert reads.count(f"{scan._WPAS}.Interface") == 2
 
+    def test_none_reads_the_first_interface_and_only_that_one(self, monkeypatch):
+        def bss(ssid, dbm):
+            return {"SSID": ("ay", ssid), "Signal": ("n", dbm), "RSN": ("a{sv}", {}),
+                    "WPA": ("a{sv}", {}), "Privacy": ("b", False)}
+
+        self._patch(
+            monkeypatch,
+            root={"Interfaces": ("ao", ["/iface/0", "/iface/1"])},
+            iface_props={
+                "/iface/0": {"Ifname": ("s", "wlan0"), "CurrentBSS": ("o", "/"), "BSSs": ("ao", ["/bss/0"])},
+                "/iface/1": {"Ifname": ("s", "wlan1"), "CurrentBSS": ("o", "/"), "BSSs": ("ao", ["/bss/1"])},
+            },
+            bss_props={"/bss/0": bss(b"Casa", -60), "/bss/1": bss(b"Casa", -70)},
+        )
+        assert [a.signal_dbm for a in scan._scan_wpa_supplicant(None, None)] == [-60]
+        assert [a.signal_dbm for a in scan._scan_wpa_supplicant(None, "wlan1")] == [-70]
+
     def test_request_scan_waits_for_scanning_to_drop(self, no_sleep):
         conn = _SeqConn([_Reply(()), _Reply((("b", True),)), _Reply((("b", False),))])
         scan._wpas_request_scan(conn, "/iface/0")
@@ -424,10 +502,17 @@ class TestWpaSupplicantBackend:
 
 class TestHelpers:
     def test_nm_security(self):
-        assert scan._nm_security(0, 0) == "open"
-        assert scan._nm_security(0, 0x100) == "psk"
-        assert scan._nm_security(0x200, 0) == "8021x"
-        assert scan._nm_security(0x1, 0) == "secured"
+        # (Flags, WpaFlags, RsnFlags), the values networkmanager.dev lists.
+        privacy, ccmp = 0x1, 0x8 | 0x80
+        assert scan._nm_security(0, 0, 0) == "open"
+        assert scan._nm_security(privacy, 0, 0) == "wep"
+        assert scan._nm_security(privacy, 0, ccmp | 0x100) == "psk"
+        assert scan._nm_security(privacy, ccmp | 0x200, 0) == "8021x"
+        assert scan._nm_security(privacy, 0, ccmp | 0x400) == "psk"            # SAE alone: WPA3-Personal
+        assert scan._nm_security(privacy, 0, ccmp | 0x100 | 0x400) == "psk"    # WPA2/WPA3 mixed
+        assert scan._nm_security(privacy, 0, 0x2000) == "8021x"                # WPA3-Enterprise 192-bit
+        assert scan._nm_security(privacy, 0x1, 0) == "secured"                 # ciphers and no key management
+        assert scan._nm_security(0, 0, ccmp | 0x800) == "secured"              # OWE: encrypted, no credentials
 
     def test_wpas_security(self):
         def bss(rsn=None, wpa=None, privacy=False):
@@ -468,6 +553,31 @@ class TestHelpers:
         conn = _Conn(_Reply(("boom",), MessageType.error))
         with pytest.raises(RuntimeError, match="D-Bus call failed"):
             scan._call(conn, None)
+
+    def test_every_call_has_a_deadline(self):
+        # jeepney waits without limit unless told otherwise, so a daemon that
+        # hung held whoever asked for a scan for as long as it stayed hung.
+        conn = _Conn(_Reply((True,)))
+        scan._name_has_owner(conn, scan._IWD)
+        scan._get_all_props(conn, "org.x", "/p", "iface")
+        scan._get_prop(conn, "org.x", "/p", "iface", "Scanning")
+        assert conn.timeouts == [scan._DBUS_TIMEOUT] * 3 and scan._DBUS_TIMEOUT > 0
+
+    def test_a_daemon_that_does_not_answer_is_an_error_and_not_a_wait(self):
+        conn = _SeqConn([TimeoutError()])
+        with pytest.raises(RuntimeError, match="no answer from the daemon in 10 s"):
+            scan._get_managed_objects(conn)
+
+    def test_strongest_first_among_the_strong_ones_too(self):
+        # The percentage is full from -50 dBm up, so by the percentage alone
+        # -49, -30 and -45 were a tie and stayed in the order the daemon gave.
+        def ap(dbm, percent=None):
+            shown = scan._dbm_to_percent(dbm) if percent is None else percent
+            return scan.AccessPoint(str(dbm), None, None, dbm, shown, "psk", False)
+
+        ordered = scan._strongest_first([ap(-49), ap(-30), ap(-70), ap(-45), ap(None, 100), ap(None, 80)])
+        assert [a.signal_dbm for a in ordered] == [-30, -45, -49, None, None, -70]
+        assert [a.signal_percent for a in ordered] == [100, 100, 100, 100, 80, 60]
 
     def test_name_has_owner(self):
         assert scan._name_has_owner(_Conn(_Reply((True,))), scan._IWD) is True
@@ -592,6 +702,30 @@ class TestKernelScanCache:
         )]
         assert scan._kernel_scan_dump("nope0") == []
         assert len(FakeNL.instances) == 1  # unknown interface: no netlink socket opened
+
+    def test_kernel_scan_dump_works_from_inside_an_event_loop(self, monkeypatch):
+        # pyroute2 0.9 cannot start its own event loop in a thread that is
+        # running one, so from a coroutine the dump is made in another thread.
+        used = []
+
+        class FakeIPRoute:
+            def __enter__(self):
+                used.append(threading.get_ident())
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def link_lookup(self, ifname):
+                return []
+
+        monkeypatch.setattr(scan, "IPRoute", FakeIPRoute)
+
+        async def main():
+            return scan._kernel_scan_dump("wlan0"), threading.get_ident()
+
+        dump, loop_thread = asyncio.run(main())
+        assert dump == [] and used and used[0] != loop_thread
 
     def test_kernel_scan_results(self, monkeypatch):
         monkeypatch.setattr(scan, "_kernel_scan_dump", lambda iface: [

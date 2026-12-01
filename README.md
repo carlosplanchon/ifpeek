@@ -21,6 +21,8 @@ uv add ifpeek            # core (only dependency: pyroute2)
 uv add "ifpeek[scan]"    # + nearby Wi-Fi scanning (iwd / NetworkManager / wpa_supplicant)
 ```
 
+The package ships its type annotations (`py.typed`).
+
 ## Features
 
 Core facts (interfaces, Wi-Fi, routes, events) come from the kernel via `pyroute2` (netlink / nl80211):
@@ -35,7 +37,7 @@ no external tools, no root. DNS is read from `resolv.conf`, and the optional Wi-
 - ESSID, BSSID, signal (dBm + %), plus the frequency and current bitrate of the associated AP.
 
 **Host network**
-- The default interface, default gateway (IPv4 / IPv6), and the configured DNS servers.
+- The default interface, default gateway (IPv4 / IPv6), and the configured DNS servers. The default route is the one in the main routing table with the lowest metric, and the interface and the gateway are always read from that same route.
 
 **Nearby Wi-Fi scan** *(optional, requires `ifpeek[scan]` + a running Wi-Fi daemon)*
 - List nearby access points (SSID, BSSID, frequency, signal, security) via **iwd, NetworkManager, or wpa_supplicant** over D-Bus, without root. `fresh=True` asks the daemon to scan first; per-BSS details the daemon does not report are completed from the kernel's scan cache (nl80211, no root either).
@@ -72,6 +74,17 @@ ifpeek.default_gateway_ipv4()              # '192.168.1.1'
 ifpeek.dns_servers()                       # ['192.168.1.1']
 ```
 
+A few things worth knowing about what these answer:
+
+- **Addresses** are the interface's own. On a point-to-point interface (PPP, many VPNs) the
+  kernel also keeps the address of the other end, and that one is not what is returned.
+- **The default route** is the main routing table's, the one `ip route` lists first. A route
+  straight out of a device, as a VPN sets, has no gateway, so `default_gateway_ipv4()` is `None`
+  while `default_interface()` names the device; a multipath route answers with its first next
+  hop. Rules that send traffic through other tables (policy routing) are not followed.
+- **From async code** every function can be called as it is, inside a running event loop too.
+  It blocks for as long as it takes, which is a few milliseconds, as any synchronous call does.
+
 ### Nearby Wi-Fi scan (optional)
 
 Requires the `scan` extra and a running Wi-Fi daemon: [iwd](https://iwd.wiki.kernel.org/),
@@ -92,6 +105,13 @@ for ap in ifpeek.scan_access_points():          # the daemon's current view, str
 
 ifpeek.scan_access_points("wlan0", fresh=True)  # ask the daemon to scan first (waits up to 15 s)
 ```
+
+Whichever daemon answers, the result reads the same. Without an interface, the first Wi-Fi
+interface the daemon lists is the one read. `bssid` is in lower case, `security` is one of
+`open`, `wep`, `psk` (WPA2 and WPA3 with a passphrase), `8021x` or `secured`, and the order is
+by signal: by `signal_percent`, and by `signal_dbm` among those the percentage cannot tell
+apart, since it is full from -50 dBm up. A daemon that stops answering is given 10 s for each
+call and then `RuntimeError` is raised, rather than the caller being held for good.
 
 One `AccessPoint` per BSS. `signal_percent` (0-100) is always present; `bssid`, `frequency` and
 `signal_dbm` are filled whenever the daemon or the kernel knows them:
@@ -118,15 +138,27 @@ for event in ifpeek.watch():          # blocks; yields as things change
 # NetworkEvent(kind='link', action='new', interface='wlan0', index=4, detail={'operstate': 'DOWN'})
 ```
 
-With `interface=...` only that interface's events are yielded (matched by
-interface index, so route and IPv6 address events are included). With
-`timeout=...` the iterator yields `None` whenever that many seconds pass
-without an event, so periodic work can share the thread:
+The subscription is made by `watch()` itself, so nothing that happens after it
+returns is missed, whenever the iteration starts. With `interface=...` only that
+interface's events are yielded (matched by interface index, so route and IPv6
+address events are included); the interface may appear after the watch began,
+or be removed and come back, and it is still followed. With `timeout=...` the
+iterator yields `None` whenever that many seconds pass without an event being
+yielded, however busy other interfaces are, so periodic work can share the
+thread:
 
 ```python
 for event in ifpeek.watch(interface="wlan0", timeout=30.0):
     if event is None:
         run_periodic_health_check()   # idle tick, every <= 30 s
+    elif event.kind == "overrun":
+        read_the_state_again()        # the kernel dropped events: see below
     else:
         react_to(event)
 ```
+
+A consumer that falls far behind makes the kernel drop events for it. That is
+reported rather than hidden: an event with `kind="overrun"` and `action="lost"`
+is yielded as soon as the kernel says so, the events it still held follow, and
+the stream carries on. What was lost is not known, so whatever state is being
+tracked should be read again.

@@ -36,9 +36,15 @@ jobs:
           enable-cache: true
 
       - name: Install project (with dev deps)
-        run: uv pip install --system -e ".[dev]"
+        run: uv pip install --system -e . --group dev
 
       - name: Run tests
+        # tests/test_kernel.py builds real interfaces and routes in a network
+        # namespace of its own. Here it is entered with the runner's passwordless
+        # sudo, and not being able to is a failure rather than a skip: those are
+        # the tests that notice when pyroute2 changes under ifpeek.
+        env:
+          IFPEEK_KERNEL_TESTS: sudo
         run: pytest
 
   build:

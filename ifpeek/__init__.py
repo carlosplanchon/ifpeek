@@ -34,3 +34,39 @@ from ifpeek.ifpeek import NetworkEvent
 
 from ifpeek.scan import scan_access_points
 from ifpeek.scan import AccessPoint
+
+# Said out loud, since the package ships its annotations (py.typed): a name
+# imported here and not listed is, to a type checker, a private one.
+__all__ = [
+    "get_loopback_interface",
+    "get_eth_interfaces",
+    "get_wifi_interfaces",
+    "interface_operstate",
+    "interface_mac_address",
+    "interface_recv_bytes",
+    "interface_sent_bytes",
+    "access_point_essid",
+    "access_point_signal_dbm",
+    "access_point_signal_percent",
+    "access_point_mac_address",
+    "access_point_frequency",
+    "access_point_bitrate",
+    "interface_type",
+    "interface_mtu",
+    "interface_has_carrier",
+    "interface_rfkill",
+    "interface_stats",
+    "InterfaceStats",
+    "interface_rate",
+    "InterfaceRate",
+    "interface_ipv4_addresses",
+    "interface_ipv6_addresses",
+    "default_gateway_ipv4",
+    "default_gateway_ipv6",
+    "default_interface",
+    "dns_servers",
+    "watch",
+    "NetworkEvent",
+    "scan_access_points",
+    "AccessPoint",
+]

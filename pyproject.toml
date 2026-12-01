@@ -24,11 +24,16 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
-    "Programming Language :: Python :: 3.15"
+    "Programming Language :: Python :: 3.15",
+    "Typing :: Typed"
 ]
 requires-python = ">=3.11"
 dependencies = [
-    "pyroute2",
+    # The oldest release the whole suite has been run against, tests/test_kernel.py
+    # included: that file is what tells a pyroute2 that changed under ifpeek from
+    # one that did not, which the mocked tests cannot (0.9 changed three things
+    # ifpeek leaned on, and they passed on both sides of it).
+    "pyroute2>=0.7.12",
 ]
 
 [project.urls]
@@ -40,6 +45,10 @@ Repository = "https://github.com/carlosplanchon/ifpeek"
 scan = [
     "jeepney>=0.8",
 ]
+
+[dependency-groups]
+# What working on ifpeek needs, kept out of the published package: as an extra
+# it was offered to everybody who installs it.
 dev = [
     "pytest>=9.1",
     "pytest-cov>=7.1",
@@ -48,6 +57,10 @@ dev = [
 
 [tool.setuptools]
 packages = ["ifpeek"]
+
+[tool.setuptools.package-data]
+# PEP 561: the annotations in the package are meant to be read by type checkers.
+ifpeek = ["py.typed"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

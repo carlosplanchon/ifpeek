@@ -33,7 +33,11 @@ jobs:
           fi
 
       - name: Run tests
-        run: uv run --extra dev pytest
+        # The dev dependency group is installed by `uv run` by default. The
+        # kernel tests enter their network namespace with sudo: see ci.yml.
+        env:
+          IFPEEK_KERNEL_TESTS: sudo
+        run: uv run pytest
 
       - name: Build sdist and wheel
         run: uv build

@@ -15,6 +15,10 @@ e.g. be in the ``wheel``/``network`` group). Per-BSS details a daemon does not
 expose (iwd reports one signal per network and no frequency; NetworkManager reports
 no dBm) are completed from the kernel's own scan cache, read over nl80211 with
 pyroute2, which is unprivileged too.
+
+Whichever daemon answers, the result reads the same: a BSSID in lower case, the
+security as one of ``open``, ``wep``, ``psk``, ``8021x`` or ``secured``, and the
+strongest access point first.
 """
 
 from time import monotonic, sleep
@@ -24,7 +28,7 @@ from pyroute2 import IPRoute
 from pyroute2.netlink import NLM_F_DUMP, NLM_F_REQUEST
 from pyroute2.netlink.nl80211 import NL80211, NL80211_NAMES, nl80211cmd
 
-from ifpeek.ifpeek import access_point_mac_address
+from ifpeek.ifpeek import _outside_event_loops, access_point_mac_address
 
 try:
     from jeepney import DBusAddress, MessageType, new_method_call
@@ -38,15 +42,20 @@ _IWD = "net.connman.iwd"
 _NM = "org.freedesktop.NetworkManager"
 _NM_PATH = "/org/freedesktop/NetworkManager"
 _NM_DEVICE_TYPE_WIFI = 2
+# NM80211ApFlags: what an access point that speaks neither WPA nor RSN says of itself.
+_NM_AP_PRIVACY = 0x1     # NM_802_11_AP_FLAGS_PRIVACY ("usually means WEP")
 # NM80211ApSecurityFlags bits used to label a network's security.
 _NM_SEC_PSK = 0x100      # NM_802_11_AP_SEC_KEY_MGMT_PSK
 _NM_SEC_8021X = 0x200    # NM_802_11_AP_SEC_KEY_MGMT_802_1X
+_NM_SEC_SAE = 0x400      # NM_802_11_AP_SEC_KEY_MGMT_SAE (WPA3-Personal)
+_NM_SEC_SUITE_B = 0x2000  # NM_802_11_AP_SEC_KEY_MGMT_EAP_SUITE_B_192 (WPA3-Enterprise)
 
 _WPAS = "fi.w1.wpa_supplicant1"
 _WPAS_PATH = "/fi/w1/wpa_supplicant1"
 
 _SCAN_TIMEOUT = 15.0   # seconds to wait for a daemon-triggered scan to finish
 _POLL_INTERVAL = 0.2   # seconds between polls of the daemon's scanning flag
+_DBUS_TIMEOUT = 10.0   # seconds a daemon has to answer any one D-Bus call
 
 
 class AccessPoint(NamedTuple):
@@ -84,9 +93,12 @@ def scan_access_points(interface: str | None = None, fresh: bool = False) -> lis
 
     Reflects the daemon's current view. With ``fresh=True`` the daemon is asked to
     scan first and the call waits, up to 15 s, for that scan to finish. Requires the
-    ``scan`` extra and a running daemon.
+    ``scan`` extra and a running daemon. A daemon that stops answering is given
+    10 s for each call and then raises RuntimeError, rather than holding the
+    caller for good.
 
-    :param interface: limit to this wireless interface; None uses the first one.
+    :param interface: limit to this wireless interface; None uses the first one
+        the daemon lists, whichever daemon it is.
     :param fresh: trigger a new scan before reading the results.
 
     """
@@ -116,8 +128,18 @@ def scan_access_points(interface: str | None = None, fresh: bool = False) -> lis
 
 def _call(conn, msg):
     """ Send `msg` and return its reply body, raising on a D-Bus error reply
-    (jeepney returns an error *message* rather than raising, so we check it). """
-    reply = conn.send_and_get_reply(msg)
+    (jeepney returns an error *message* rather than raising, so we check it).
+
+    Every call has `_DBUS_TIMEOUT` seconds to be answered. jeepney waits without
+    limit unless told otherwise, so a daemon that hung, which a Wi-Fi daemon
+    over a flaky driver does, held whoever asked for a scan for as long as it
+    stayed hung, with nothing raised and nothing to catch. """
+    try:
+        reply = conn.send_and_get_reply(msg, timeout=_DBUS_TIMEOUT)
+    except TimeoutError:
+        raise RuntimeError(
+            f"D-Bus call failed: no answer from the daemon in {_DBUS_TIMEOUT:g} s"
+        ) from None
     if reply.header.message_type == MessageType.error:
         detail = reply.body[0] if reply.body else "unknown D-Bus error"
         raise RuntimeError(f"D-Bus call failed: {detail}")
@@ -162,6 +184,20 @@ def _dbm_to_percent(dbm):
     return min(max(2 * (dbm + 100), 0), 100)
 
 
+def _strongest_first(access_points):
+    """ Order access points by signal, strongest first.
+
+    By the percentage, which every backend has, and within one percentage by
+    the dBm when it is known. The percentage alone is not an order: it is full
+    from -50 dBm up, so an access point at -30 and one at -49 were both 100 and
+    came out in whatever order the daemon happened to list them. """
+    return sorted(
+        access_points,
+        key=lambda ap: (ap.signal_percent, ap.signal_dbm if ap.signal_dbm is not None else -1000),
+        reverse=True,
+    )
+
+
 def _wait_until(done, timeout=_SCAN_TIMEOUT, interval=_POLL_INTERVAL):
     """ Poll `done()` until it is true or `timeout` seconds pass. Returns whether
     it became true. """
@@ -186,6 +222,7 @@ def _kernel_scan_results(interface) -> dict[str, KernelBss]:
         return {}
 
 
+@_outside_event_loops
 def _kernel_scan_dump(interface):
     """ The raw NL80211_CMD_GET_SCAN dump for `interface`: a list of nl80211 messages. """
     with IPRoute() as ipr:
@@ -359,14 +396,12 @@ def _iwd_access_points(ordered, objects, bss_by_network=None, kernel=None, conne
                 security=security,
                 connected=connected and this_one,
             ))
-    access_points.sort(key=lambda ap: ap.signal_percent, reverse=True)
-    return access_points
+    return _strongest_first(access_points)
 
 
 # --- NetworkManager backend -------------------------------------------------
 
 def _scan_networkmanager(conn, interface, fresh=False):
-    access_points = []
     for dev_path in _nm_get_devices(conn):
         dev = _get_all_props(conn, _NM, dev_path, f"{_NM}.Device")
         if _prop(dev, "DeviceType") != _NM_DEVICE_TYPE_WIFI:
@@ -382,9 +417,13 @@ def _scan_networkmanager(conn, interface, fresh=False):
         for ap_path in _nm_get_access_points(conn, dev_path):
             props = _get_all_props(conn, _NM, ap_path, f"{_NM}.AccessPoint")
             found.append(_nm_access_point(props, ap_path == active))
-        access_points.extend(_fill_from_kernel(found, _kernel_scan_results(name) if name else {}))
-    access_points.sort(key=lambda ap: ap.signal_percent, reverse=True)
-    return access_points
+        # One device, the one asked for or the first Wi-Fi one, as the iwd
+        # backend does. Every device used to be read and their lists put
+        # together, so with two cards each access point was there twice.
+        return _strongest_first(
+            _fill_from_kernel(found, _kernel_scan_results(name) if name else {})
+        )
+    return []
 
 
 def _nm_get_devices(conn):
@@ -412,13 +451,19 @@ def _nm_request_scan(conn, dev_path):
 
 def _nm_access_point(props, connected):
     """ Build an AccessPoint from NetworkManager AccessPoint properties. """
+    bssid = _prop(props, "HwAddress")
     return AccessPoint(
         ssid=_decode_ssid(_prop(props, "Ssid", b"")),
-        bssid=_prop(props, "HwAddress"),
+        # NetworkManager writes an address in capitals. The other two backends
+        # give it in lower case, and so does access_point_mac_address(): one
+        # access point has to be one string whichever daemon saw it.
+        bssid=bssid.lower() if bssid else None,
         frequency=_prop(props, "Frequency"),
         signal_dbm=None,  # NM only exposes a percentage; completed from the kernel cache
         signal_percent=int(_prop(props, "Strength", 0)),
-        security=_nm_security(_prop(props, "WpaFlags", 0), _prop(props, "RsnFlags", 0)),
+        security=_nm_security(
+            _prop(props, "Flags", 0), _prop(props, "WpaFlags", 0), _prop(props, "RsnFlags", 0)
+        ),
         connected=connected,
     )
 
@@ -433,13 +478,20 @@ def _format_mac(raw):
     return ":".join(f"{b:02x}" for b in bytes(raw))
 
 
-def _nm_security(wpa_flags, rsn_flags):
-    flags = wpa_flags | rsn_flags
-    if flags == 0:
-        return "open"
-    if flags & _NM_SEC_8021X:
+def _nm_security(flags, wpa_flags, rsn_flags):
+    """ open / wep / psk / 8021x from an access point's Flags, WpaFlags and RsnFlags.
+
+    WEP is in neither WpaFlags nor RsnFlags: an access point that asks for a key
+    and speaks no WPA at all says so with the privacy bit of Flags and nothing
+    else. Read without it, a WEP network was "open". And a network that offers
+    only SAE, which is WPA3 with a passphrase, is "psk" like the WPA2 one it
+    replaces, as the wpa_supplicant backend calls it. """
+    security = wpa_flags | rsn_flags
+    if security == 0:
+        return "wep" if flags & _NM_AP_PRIVACY else "open"
+    if security & (_NM_SEC_8021X | _NM_SEC_SUITE_B):
         return "8021x"
-    if flags & _NM_SEC_PSK:
+    if security & (_NM_SEC_PSK | _NM_SEC_SAE):
         return "psk"
     return "secured"
 
@@ -448,7 +500,6 @@ def _nm_security(wpa_flags, rsn_flags):
 
 def _scan_wpa_supplicant(conn, interface, fresh=False):
     root = _get_all_props(conn, _WPAS, _WPAS_PATH, _WPAS)
-    access_points = []
     for iface_path in _prop(root, "Interfaces", []):
         iface = _get_all_props(conn, _WPAS, iface_path, f"{_WPAS}.Interface")
         if interface is not None and _prop(iface, "Ifname") != interface:
@@ -457,11 +508,13 @@ def _scan_wpa_supplicant(conn, interface, fresh=False):
             _wpas_request_scan(conn, iface_path)
             iface = _get_all_props(conn, _WPAS, iface_path, f"{_WPAS}.Interface")  # BSSs refreshed
         current = _prop(iface, "CurrentBSS")
+        access_points = []
         for bss_path in _prop(iface, "BSSs", []):
             bss = _get_all_props(conn, _WPAS, bss_path, f"{_WPAS}.BSS")
             access_points.append(_wpas_access_point(bss, bss_path == current))
-    access_points.sort(key=lambda ap: ap.signal_percent, reverse=True)
-    return access_points
+        # One interface, the one asked for or the first, as the other backends do.
+        return _strongest_first(access_points)
+    return []
 
 
 def _wpas_request_scan(conn, iface_path):
