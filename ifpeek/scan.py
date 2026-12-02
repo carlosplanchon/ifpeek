@@ -19,16 +19,36 @@ pyroute2, which is unprivileged too.
 Whichever daemon answers, the result reads the same: a BSSID in lower case, the
 security as one of ``open``, ``wep``, ``psk``, ``8021x`` or ``secured``, and the
 strongest access point first.
+
+The kernel's cache is not read once, at the end of a scan. iwd makes a scan out of
+several sweeps (the 2.4 GHz channels most used, the 5 GHz band, the rest of
+2.4 GHz), each of which, finishing, clears out of the cache what the one before
+it heard. Read at the end, the cache held the last sweep and little else: on a
+real walk one sighting in seven came back with a frequency, most of them on the
+least used channels, and the others with the signal of their network, which where
+a network has several access points is that of one of them. So the cache is read
+as each sweep finishes, which the kernel announces, and each access point keeps
+the reading taken while its own channel was being swept, together with when that
+was (``seen_ms_ago``).
 """
 
+from select import select
+from socket import AF_NETLINK, SOCK_RAW, if_nametoindex, socket
+from struct import unpack_from
 from time import monotonic, sleep
 from typing import NamedTuple
 
 from pyroute2 import IPRoute
-from pyroute2.netlink import NLM_F_DUMP, NLM_F_REQUEST
+from pyroute2.netlink import (
+    NETLINK_ADD_MEMBERSHIP,
+    NETLINK_GENERIC,
+    NLM_F_DUMP,
+    NLM_F_REQUEST,
+    SOL_NETLINK,
+)
 from pyroute2.netlink.nl80211 import NL80211, NL80211_NAMES, nl80211cmd
 
-from ifpeek.ifpeek import _outside_event_loops, access_point_mac_address
+from ifpeek.ifpeek import _NETLINK_BUFFER, _outside_event_loops, access_point_mac_address
 
 try:
     from jeepney import DBusAddress, MessageType, new_method_call
@@ -55,7 +75,22 @@ _WPAS_PATH = "/fi/w1/wpa_supplicant1"
 
 _SCAN_TIMEOUT = 15.0   # seconds to wait for a daemon-triggered scan to finish
 _POLL_INTERVAL = 0.2   # seconds between polls of the daemon's scanning flag
+_SETTLE_INTERVAL = 0.02  # and how soon to look again once the kernel says a sweep is over
 _DBUS_TIMEOUT = 10.0   # seconds a daemon has to answer any one D-Bus call
+
+# The kernel's announcement that a sweep is over, as much of it as is read here:
+# 16 bytes of netlink header, 4 of generic netlink header that start with the
+# command, and then the attributes, numbered as <linux/nl80211.h> numbers them.
+_NLMSG_HEADER = 16
+_GENL_HEADER = 4
+_NLA_TYPE_MASK = 0x3FFF       # an attribute's type, without the two flags above it
+_ATTR_IFINDEX = 3             # NL80211_ATTR_IFINDEX
+_ATTR_SCAN_FREQUENCIES = 44   # NL80211_ATTR_SCAN_FREQUENCIES
+_SWEEP_OVER = (
+    NL80211_NAMES["NL80211_CMD_NEW_SCAN_RESULTS"],
+    NL80211_NAMES["NL80211_CMD_SCAN_ABORTED"],
+)
+_BSS_ASSOCIATED = 1           # NL80211_BSS_STATUS_ASSOCIATED
 
 
 class AccessPoint(NamedTuple):
@@ -69,6 +104,14 @@ class AccessPoint(NamedTuple):
     current); without them ``frequency`` is None and ``signal_dbm`` is the network's
     signal. NetworkManager reports no dBm, completed from the kernel cache the same
     way.
+
+    ``seen_ms_ago`` says when that reading is from: how many milliseconds before
+    the call returned the kernel heard this BSS. It is None when the kernel has no
+    reading of it, which after ``fresh=True`` means the scan did not hear it and
+    the daemon lists it from an earlier one. A scan sweeps its channels over
+    several seconds, so the access points of one result were not all heard at one
+    moment: somebody walking was in a different place for each, and this is what
+    says how far back.
     """
     ssid: str
     bssid: str | None
@@ -77,13 +120,23 @@ class AccessPoint(NamedTuple):
     signal_percent: int
     security: str
     connected: bool
+    seen_ms_ago: int | None = None
 
 
 class KernelBss(NamedTuple):
-    """One entry of the kernel's scan cache (nl80211 GET_SCAN)."""
+    """One entry of the kernel's scan cache (nl80211 GET_SCAN).
+
+    ``heard`` is when the kernel last heard it, on the monotonic clock: the
+    cache is read more than once during a scan, and an age only means something
+    beside the moment it was read at. ``on_channel`` says the signal is known to
+    have been measured on the channel the BSS is on, which is not a given: see
+    `_keep_best`.
+    """
     frequency: int | None
     signal_dbm: int | None
     ssid: str | None
+    heard: float | None = None
+    on_channel: bool = False
 
 
 def scan_access_points(interface: str | None = None, fresh: bool = False) -> list[AccessPoint]:
@@ -92,10 +145,13 @@ def scan_access_points(interface: str | None = None, fresh: bool = False) -> lis
     Wi-Fi daemon (iwd, NetworkManager or wpa_supplicant, auto-detected).
 
     Reflects the daemon's current view. With ``fresh=True`` the daemon is asked to
-    scan first and the call waits, up to 15 s, for that scan to finish. Requires the
-    ``scan`` extra and a running daemon. A daemon that stops answering is given
-    10 s for each call and then raises RuntimeError, rather than holding the
-    caller for good.
+    scan first and the call waits, up to 15 s, for that scan to finish. A scan
+    takes seconds and does not hear everything at once, so each access point
+    says how long before the call returned it was heard (``seen_ms_ago``).
+
+    Requires the ``scan`` extra and a running daemon. A daemon that stops
+    answering is given 10 s for each call and then raises RuntimeError, rather
+    than holding the caller for good.
 
     :param interface: limit to this wireless interface; None uses the first one
         the daemon lists, whichever daemon it is.
@@ -211,13 +267,14 @@ def _wait_until(done, timeout=_SCAN_TIMEOUT, interval=_POLL_INTERVAL):
 
 # --- kernel scan cache (nl80211, no root) -----------------------------------
 
-def _kernel_scan_results(interface) -> dict[str, KernelBss]:
+def _kernel_scan_results(interface, swept=()) -> dict[str, KernelBss]:
     """ {bssid: KernelBss} from the kernel's scan cache for `interface`
     (NL80211_CMD_GET_SCAN, which unlike triggering a scan needs no privilege).
     Empty when the interface is unknown or nl80211 is unavailable. Entries expire
-    about 30 s after the scan that produced them. """
+    about 30 s after the scan that produced them. `swept` is the frequencies of
+    the sweep that has just finished, when that is why the cache is read. """
     try:
-        return _parse_kernel_bss(_kernel_scan_dump(interface))
+        return _parse_kernel_bss(_kernel_scan_dump(interface), monotonic(), swept)
     except Exception:
         return {}
 
@@ -242,8 +299,15 @@ def _kernel_scan_dump(interface):
         nl.close()
 
 
-def _parse_kernel_bss(messages) -> dict[str, KernelBss]:
-    """ Pick BSSID, frequency, signal and SSID out of GET_SCAN messages. """
+def _parse_kernel_bss(messages, now=None, swept=()) -> dict[str, KernelBss]:
+    """ Pick BSSID, frequency, signal, SSID and age out of GET_SCAN messages.
+
+    `now` is the monotonic time the dump was made at: the kernel gives an age,
+    and with it that becomes the moment each BSS was heard. `swept` is the
+    frequencies of the sweep the dump comes after, if it comes after one: a BSS
+    on one of them was measured on its own channel. So was the one the card is
+    associated to, whatever was swept, as that entry is never cleared: see
+    `_keep_best`. """
     results = {}
     for message in messages:
         bss = message.get_attr("NL80211_ATTR_BSS")
@@ -252,12 +316,135 @@ def _parse_kernel_bss(messages) -> dict[str, KernelBss]:
         bssid = bss.get_attr("NL80211_BSS_BSSID")
         if not bssid:
             continue
+        frequency = bss.get_attr("NL80211_BSS_FREQUENCY")
+        ago = bss.get_attr("NL80211_BSS_SEEN_MS_AGO")
         results[bssid.lower()] = KernelBss(
-            frequency=bss.get_attr("NL80211_BSS_FREQUENCY"),
+            frequency=frequency,
             signal_dbm=_mbm_to_dbm(bss.get_attr("NL80211_BSS_SIGNAL_MBM")),
             ssid=_ie_ssid(bss.get_attr("NL80211_BSS_INFORMATION_ELEMENTS")),
+            heard=now - ago / 1000 if now is not None and isinstance(ago, int) else None,
+            on_channel=(
+                frequency in swept
+                or bss.get_attr("NL80211_BSS_STATUS") == _BSS_ASSOCIATED
+            ),
         )
     return results
+
+
+def _keep_best(heard, reading):
+    """ Add one reading of the kernel's cache to what has been heard so far,
+    keeping one reading of each BSS: one taken on its own channel rather than
+    one that was not, and of two alike the later.
+
+    The later alone is not it. The kernel files a BSS under the channel its
+    frames say it is on, whatever channel the card was tuned to when one
+    arrived, and a strong access point is heard from far off its own: one on
+    2462 MHz that measured -57 dBm in the sweep of its channel measured -93 dBm,
+    36 dB less, in the sweep of other channels three and a half seconds later.
+    The kernel does not let such a frame change the signal of an entry it
+    holds. But iwd has each sweep clear the cache of the one before, so by then
+    the kernel held nothing of that access point, made a new entry of the weak
+    frame, and that was what a read at the end of the scan returned.
+
+    An entry that has left the cache since stays here as it was last read. """
+    for bssid, bss in reading.items():
+        known = heard.get(bssid)
+        if known is None or _standing(bss) >= _standing(known):
+            heard[bssid] = bss
+
+
+def _standing(bss):
+    """ What one reading of a BSS is preferred to another by. """
+    return bss.on_channel, bss.heard if bss.heard is not None else float("-inf")
+
+
+def _ms_ago(cached, now):
+    """ How long before `now` a cache entry was heard, in whole milliseconds, or
+    None when either is unknown. """
+    if cached is None or cached.heard is None or now is None:
+        return None
+    return max(0, round((now - cached.heard) * 1000))
+
+
+@_outside_event_loops
+def _scan_group():
+    """ The id of the netlink group nl80211 announces scans on. """
+    nl = NL80211()
+    try:
+        nl.bind()
+        return nl.mcast_groups["scan"]
+    finally:
+        nl.close()
+
+
+def _scan_events(interface):
+    """ A socket that becomes readable whenever the kernel starts or finishes a
+    scan, and the index of `interface`, which is what tells its sweeps from
+    another card's. (None, None) when they are not to be had: no nl80211, no
+    such interface, or not allowed.
+
+    A socket of our own, read with recv(), and pyroute2 only to find the group:
+    its sockets keep what they read in a queue of their own, where select()
+    cannot see it, which is why watch() has its own too. Joining the group
+    needs no privilege. """
+    try:
+        index = if_nametoindex(interface)
+        group = _scan_group()
+        events = socket(AF_NETLINK, SOCK_RAW, NETLINK_GENERIC)
+        try:
+            events.bind((0, 0))
+            events.setsockopt(SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, group)
+        except BaseException:
+            events.close()
+            raise
+        return events, index
+    except Exception:
+        return None, None
+
+
+def _sweep_over(data, index):
+    """ What a datagram from nl80211's scan group says is over on the interface
+    of index `index`: the frequencies, in MHz, of the sweep that finished there.
+    None when it says anything else: a sweep starting, or one on another card. """
+    if len(data) <= _NLMSG_HEADER or data[_NLMSG_HEADER] not in _SWEEP_OVER:
+        return None
+    interface, frequencies = None, set()
+    offset = _NLMSG_HEADER + _GENL_HEADER
+    while offset + 4 <= len(data):
+        length, kind = unpack_from("=HH", data, offset)
+        if length < 4:
+            break
+        end = min(offset + length, len(data))
+        kind &= _NLA_TYPE_MASK
+        if kind == _ATTR_IFINDEX and end - offset >= 8:
+            interface = unpack_from("=I", data, offset + 4)[0]
+        elif kind == _ATTR_SCAN_FREQUENCIES:
+            # An attribute of eight bytes for each frequency, the last four the MHz.
+            frequencies.update(
+                unpack_from("=I", data, inner + 4)[0] for inner in range(offset + 4, end - 7, 8)
+            )
+        offset += (length + 3) & ~3
+    return frozenset(frequencies) if interface == index else None
+
+
+def _sweep_finished(events, index, timeout):
+    """ Wait up to `timeout` seconds for the kernel to say that a sweep is over
+    on the interface of index `index`, and return the frequencies it covered,
+    coming back at once: none of them when it is over and they cannot be told.
+    None when no sweep finished meanwhile. Without a socket to hear it on, this
+    only waits. """
+    if events is None:
+        sleep(timeout)
+        return None
+    if not select([events], [], [], timeout)[0]:
+        return None
+    try:
+        data = events.recv(_NETLINK_BUFFER)
+    except OSError:
+        # The socket overran. Something happened, and reading the cache is how
+        # to find out what.
+        return frozenset()
+    return _sweep_over(data, index)
 
 
 def _mbm_to_dbm(value):
@@ -277,9 +464,9 @@ def _ie_ssid(elements):
     return ssid if isinstance(ssid, str) else None
 
 
-def _fill_from_kernel(access_points, kernel):
+def _fill_from_kernel(access_points, kernel, now=None):
     """ Complete the frequency / dBm a backend left None from the kernel cache,
-    matched by BSSID. """
+    matched by BSSID, and say how long before `now` the kernel heard each. """
     filled = []
     for ap in access_points:
         cached = kernel.get(ap.bssid.lower()) if ap.bssid else None
@@ -289,6 +476,7 @@ def _fill_from_kernel(access_points, kernel):
         filled.append(ap._replace(
             frequency=ap.frequency if ap.frequency is not None else cached.frequency,
             signal_dbm=ap.signal_dbm if ap.signal_dbm is not None else cached.signal_dbm,
+            seen_ms_ago=_ms_ago(cached, now),
         ))
     return filled
 
@@ -308,17 +496,24 @@ def _scan_iwd(conn, interface, fresh=False):
     station_path = _select_iwd_station(objects, interface)
     if station_path is None:
         return []
-    if fresh:
-        _iwd_request_scan(conn, station_path)
-        objects = _get_managed_objects(conn)  # BSS objects are rebuilt after a scan
     device = _prop(objects.get(station_path, {}).get(f"{_IWD}.Device", {}), "Name")
+    heard = {}
+    if fresh:
+        heard = _iwd_request_scan(conn, station_path, device)
+        objects = _get_managed_objects(conn)  # BSS objects are rebuilt after a scan
+    if device:
+        # And once at the end, scan or no scan: the cache as it stands, which
+        # after a scan adds the card's own access point as it is heard now, and
+        # whatever the kernel's announcements did not bring.
+        _keep_best(heard, _kernel_scan_results(device))
     ordered = _get_ordered_networks(conn, station_path)
     return _iwd_access_points(
         ordered,
         objects,
         _iwd_bss_by_network(objects),
-        _kernel_scan_results(device) if device else {},
+        heard,
         _connected_bssid(device) if device else None,
+        monotonic(),
     )
 
 
@@ -334,17 +529,39 @@ def _get_ordered_networks(conn, station_path):
     return _call(conn, new_method_call(station, "GetOrderedNetworks"))[0]
 
 
-def _iwd_request_scan(conn, station_path):
-    """ Ask iwd to scan and wait until its Scanning flag drops (best effort: a
-    refused request or a timeout just means the current view is used). """
+def _iwd_request_scan(conn, station_path, device=None):
+    """ Ask iwd to scan, wait until its Scanning flag drops, and return what the
+    kernel heard on `device` meanwhile, {bssid: KernelBss} (best effort: a
+    refused request or a timeout just means the current view is used).
+
+    The cache is read each time the kernel says a sweep is over: it then holds
+    that sweep whole, and goes on holding it until the next one is over. Where
+    the kernel cannot be listened to, the cache is read at every poll of the
+    flag instead. That still catches each sweep whole, so long as the one after
+    it lasts longer than the wait between two polls, but not which channels it
+    was of, so there the later of two readings is the one kept. """
+    heard = {}
     station = DBusAddress(station_path, bus_name=_IWD, interface=f"{_IWD}.Station")
+    events, index = _scan_events(device) if device else (None, None)
     try:
         _call(conn, new_method_call(station, "Scan"))
-        _wait_until(lambda: not _get_prop(
-            conn, _IWD, station_path, f"{_IWD}.Station", "Scanning"
-        ))
+        deadline = monotonic() + _SCAN_TIMEOUT
+        wait = _POLL_INTERVAL
+        while _get_prop(conn, _IWD, station_path, f"{_IWD}.Station", "Scanning"):
+            if monotonic() >= deadline:
+                break
+            swept = _sweep_finished(events, index, wait)
+            if device and (swept is not None or events is None):
+                _keep_best(heard, _kernel_scan_results(device, swept or ()))
+            # iwd drops its flag a moment after the kernel announces the last
+            # sweep, so after an announcement the flag is looked at again soon.
+            wait = _POLL_INTERVAL if swept is None else _SETTLE_INTERVAL
     except RuntimeError:
         pass
+    finally:
+        if events is not None:
+            events.close()
+    return heard
 
 
 def _select_iwd_station(objects, interface):
@@ -372,7 +589,9 @@ def _iwd_bss_by_network(objects):
     return result
 
 
-def _iwd_access_points(ordered, objects, bss_by_network=None, kernel=None, connected_bssid=None):
+def _iwd_access_points(
+    ordered, objects, bss_by_network=None, kernel=None, connected_bssid=None, now=None
+):
     bss_by_network = bss_by_network or {}
     kernel = kernel or {}
     access_points = []
@@ -395,6 +614,7 @@ def _iwd_access_points(ordered, objects, bss_by_network=None, kernel=None, conne
                 signal_percent=_dbm_to_percent(dbm),
                 security=security,
                 connected=connected and this_one,
+                seen_ms_ago=_ms_ago(cached, now),
             ))
     return _strongest_first(access_points)
 
@@ -421,7 +641,7 @@ def _scan_networkmanager(conn, interface, fresh=False):
         # backend does. Every device used to be read and their lists put
         # together, so with two cards each access point was there twice.
         return _strongest_first(
-            _fill_from_kernel(found, _kernel_scan_results(name) if name else {})
+            _fill_from_kernel(found, _kernel_scan_results(name) if name else {}, monotonic())
         )
     return []
 
@@ -512,6 +732,14 @@ def _scan_wpa_supplicant(conn, interface, fresh=False):
         for bss_path in _prop(iface, "BSSs", []):
             bss = _get_all_props(conn, _WPAS, bss_path, f"{_WPAS}.BSS")
             access_points.append(_wpas_access_point(bss, bss_path == current))
+        # wpa_supplicant reports the frequency and the dBm itself. The kernel
+        # is asked only for when it heard each of them.
+        name = _prop(iface, "Ifname")
+        kernel = _kernel_scan_results(name) if name else {}
+        now = monotonic()
+        access_points = [
+            ap._replace(seen_ms_ago=_ms_ago(kernel.get(ap.bssid), now)) for ap in access_points
+        ]
         # One interface, the one asked for or the first, as the other backends do.
         return _strongest_first(access_points)
     return []

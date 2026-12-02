@@ -40,7 +40,7 @@ no external tools, no root. DNS is read from `resolv.conf`, and the optional Wi-
 - The default interface, default gateway (IPv4 / IPv6), and the configured DNS servers. The default route is the one in the main routing table with the lowest metric, and the interface and the gateway are always read from that same route.
 
 **Nearby Wi-Fi scan** *(optional, requires `ifpeek[scan]` + a running Wi-Fi daemon)*
-- List nearby access points (SSID, BSSID, frequency, signal, security) via **iwd, NetworkManager, or wpa_supplicant** over D-Bus, without root. `fresh=True` asks the daemon to scan first; per-BSS details the daemon does not report are completed from the kernel's scan cache (nl80211, no root either).
+- List nearby access points (SSID, BSSID, frequency, signal, security, and how long ago each was heard) via **iwd, NetworkManager, or wpa_supplicant** over D-Bus, without root. `fresh=True` asks the daemon to scan first; per-BSS details the daemon does not report are completed from the kernel's scan cache (nl80211, no root either), which is read while the scan goes on, so that what it heard early is not lost by the end.
 
 **Events**
 - `watch()`: a live stream of link / address / route changes (netlink, no root), to react instead of poll.
@@ -101,7 +101,8 @@ import ifpeek
 for ap in ifpeek.scan_access_points():          # the daemon's current view, strongest signal first
     print(ap.ssid, ap.bssid, ap.frequency, ap.signal_dbm, ap.security)
 # AccessPoint(ssid='MyNetwork', bssid='aa:bb:cc:dd:ee:ff', frequency=5180,
-#             signal_dbm=-47, signal_percent=100, security='psk', connected=True)
+#             signal_dbm=-47, signal_percent=100, security='psk', connected=True,
+#             seen_ms_ago=1730)
 
 ifpeek.scan_access_points("wlan0", fresh=True)  # ask the daemon to scan first (waits up to 15 s)
 ```
@@ -123,8 +124,25 @@ One `AccessPoint` per BSS. `signal_percent` (0-100) is always present; `bssid`, 
 - **NetworkManager** reports no dBm; it is completed from the kernel cache by BSSID.
 - **wpa_supplicant** reports everything itself.
 
-> **Backend status:** the **iwd** backend, `fresh=True` on iwd and the kernel-cache completion are verified
-> against a live daemon. The **NetworkManager** and **wpa_supplicant** backends, including their
+With `fresh=True` on iwd the kernel's cache is read while the scan goes on, and not once at the end.
+iwd scans in several sweeps (the 2.4 GHz channels most used, the 5 GHz band, the rest of 2.4 GHz),
+and each sweep, finishing, clears from the cache what the one before it heard: at the end it holds
+the last sweep and little else, and every access point of the others would come back with no
+frequency and with its network's signal. So the cache is read each time the kernel announces a
+sweep over, and each access point keeps the reading taken while its own channel was being swept.
+That last part matters: a strong access point is also heard while the card is tuned to other
+channels, far weaker (one measured -57 dBm on its channel and -93 dBm from others, seconds later),
+and the kernel files that frame under the access point's own frequency all the same.
+
+`seen_ms_ago` is how long before the call returned the kernel heard that BSS, in milliseconds: the
+age of the frequency and the dBm beside it. A scan takes seconds and sweeps its channels one after
+another, so the access points of one result were not all heard at one moment, and whoever is moving
+was in a different place for each. It is `None` when the kernel has no reading of that BSS, which
+after `fresh=True` is an access point the scan did not hear and the daemon lists from an earlier
+one. An age longer than the call took is likewise a reading from before the scan.
+
+> **Backend status:** the **iwd** backend, `fresh=True` on iwd, the kernel-cache completion and the ages
+> are verified against a live daemon. The **NetworkManager** and **wpa_supplicant** backends, including their
 > `fresh=True`, are implemented against their documented D-Bus APIs and unit-tested, but not yet
 > exercised against a live daemon. Bug reports welcome.
 
