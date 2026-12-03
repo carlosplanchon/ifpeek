@@ -40,7 +40,7 @@ no external tools, no root. DNS is read from `resolv.conf`, and the optional Wi-
 - The default interface, default gateway (IPv4 / IPv6), and the configured DNS servers. The default route is the one in the main routing table with the lowest metric, and the interface and the gateway are always read from that same route.
 
 **Nearby Wi-Fi scan** *(optional, requires `ifpeek[scan]` + a running Wi-Fi daemon)*
-- List nearby access points (SSID, BSSID, frequency, signal, security, and how long ago each was heard) via **iwd, NetworkManager, or wpa_supplicant** over D-Bus, without root. `fresh=True` asks the daemon to scan first; per-BSS details the daemon does not report are completed from the kernel's scan cache (nl80211, no root either), which is read while the scan goes on, so that what it heard early is not lost by the end.
+- List nearby access points (SSID, BSSID, frequency, signal, security, and how long ago each was heard) via **iwd, NetworkManager, or wpa_supplicant** over D-Bus, without root. `fresh=True` asks the daemon to scan first; per-BSS details the daemon does not report are completed from the kernel's scan cache (nl80211, no root either), which is read while the scan goes on, so that what it heard early is not lost by the end. `wifi_scan()` also says which frequencies the scan swept, so that an access point missing from the list can be told apart from one on a channel nobody listened to.
 
 **Events**
 - `watch()`: a live stream of link / address / route changes (netlink, no root), to react instead of poll.
@@ -105,6 +105,10 @@ for ap in ifpeek.scan_access_points():          # the daemon's current view, str
 #             seen_ms_ago=1730)
 
 ifpeek.scan_access_points("wlan0", fresh=True)  # ask the daemon to scan first (waits up to 15 s)
+
+scan = ifpeek.wifi_scan("wlan0", fresh=True)    # the same, and the frequencies the scan swept
+scan.access_points                               # [AccessPoint(...), ...]
+sorted(scan.swept)                               # [2412, 2417, ..., 5805, 5825]
 ```
 
 Whichever daemon answers, the result reads the same. Without an interface, the first Wi-Fi
@@ -141,10 +145,22 @@ was in a different place for each. It is `None` when the kernel has no reading o
 after `fresh=True` is an access point the scan did not hear and the daemon lists from an earlier
 one. An age longer than the call took is likewise a reading from before the scan.
 
-> **Backend status:** the **iwd** backend, `fresh=True` on iwd, the kernel-cache completion and the ages
-> are verified against a live daemon. The **NetworkManager** and **wpa_supplicant** backends, including their
-> `fresh=True`, are implemented against their documented D-Bus APIs and unit-tested, but not yet
-> exercised against a live daemon. Bug reports welcome.
+`wifi_scan()` returns the same access points with the frequencies, in MHz, the scan swept beside
+them (`swept`), which the kernel names as each sweep finishes. An access point on one of them that is
+not in the list was listened for and not heard. One on a frequency that is not in it was not
+listened for at all: a scan of some channels only, or a card with no 5 GHz, hears nothing on the
+others, and an access point missing from its list is then no sign of one gone. Nothing is in `swept`
+that was not swept: a sweep that was aborted adds nothing, since the kernel names the frequencies
+it was asked to sweep and not how far it got, so `swept` can fall short and never goes over. It is
+`None` without `fresh=True`, where no scan is asked for and the daemon's view comes from scans the
+call did not see, and where the kernel cannot be listened to. An empty set is a scan that swept
+nothing, which is what a refused one is: the daemon answers with its view from before.
+
+> **Backend status:** the **iwd** backend, `fresh=True` on iwd, the kernel-cache completion, the ages
+> and the frequencies swept are verified against a live daemon. The **NetworkManager** and
+> **wpa_supplicant** backends, including their `fresh=True` and what it swept, are implemented against
+> their documented D-Bus APIs and unit-tested, but not yet exercised against a live daemon. Bug
+> reports welcome.
 
 ### Watch for changes (event stream)
 

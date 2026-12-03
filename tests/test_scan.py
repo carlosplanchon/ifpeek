@@ -158,28 +158,47 @@ class TestDispatch:
 
     def test_uses_iwd_when_present(self, monkeypatch):
         self._detect(monkeypatch, iwd=True)
-        monkeypatch.setattr(scan, "_scan_iwd", lambda conn, iface, fresh=False: ["iwd-result", fresh])
+        monkeypatch.setattr(
+            scan, "_scan_iwd", lambda conn, iface, fresh=False: scan.WifiScan(["iwd-result", fresh], None)
+        )
         assert ifpeek.scan_access_points() == ["iwd-result", False]
 
     def test_passes_fresh_to_the_backend(self, monkeypatch):
         self._detect(monkeypatch, iwd=True)
-        monkeypatch.setattr(scan, "_scan_iwd", lambda conn, iface, fresh=False: [iface, fresh])
+        monkeypatch.setattr(
+            scan, "_scan_iwd", lambda conn, iface, fresh=False: scan.WifiScan([iface, fresh], None)
+        )
         assert ifpeek.scan_access_points("wlan0", fresh=True) == ["wlan0", True]
 
     def test_uses_networkmanager_when_iwd_absent(self, monkeypatch):
         self._detect(monkeypatch, iwd=False, nm=True)
-        monkeypatch.setattr(scan, "_scan_networkmanager", lambda conn, iface, fresh=False: ["nm-result"])
+        monkeypatch.setattr(
+            scan, "_scan_networkmanager", lambda conn, iface, fresh=False: scan.WifiScan(["nm-result"], None)
+        )
         assert ifpeek.scan_access_points() == ["nm-result"]
 
     def test_uses_wpa_supplicant_when_others_absent(self, monkeypatch):
         self._detect(monkeypatch, wpas=True)
-        monkeypatch.setattr(scan, "_scan_wpa_supplicant", lambda conn, iface, fresh=False: ["wpas-result"])
+        monkeypatch.setattr(
+            scan, "_scan_wpa_supplicant", lambda conn, iface, fresh=False: scan.WifiScan(["wpas-result"], None)
+        )
         assert ifpeek.scan_access_points() == ["wpas-result"]
+
+    def test_wifi_scan_says_what_its_scan_swept_as_well(self, monkeypatch):
+        # The same scan as scan_access_points(), from whichever daemon answers,
+        # with the frequencies swept beside the access points.
+        found = scan.WifiScan(["wpas-result"], frozenset({2412, 5180}))
+        self._detect(monkeypatch, wpas=True)
+        monkeypatch.setattr(scan, "_scan_wpa_supplicant", lambda conn, iface, fresh=False: found)
+        assert ifpeek.wifi_scan("wlan0", fresh=True) == found
+        assert ifpeek.wifi_scan("wlan0", fresh=True).swept == {2412, 5180}
 
     def test_raises_when_no_daemon(self, monkeypatch):
         self._detect(monkeypatch, iwd=False, nm=False)
         with pytest.raises(RuntimeError, match="Wi-Fi daemon on D-Bus"):
             ifpeek.scan_access_points()
+        with pytest.raises(RuntimeError, match="Wi-Fi daemon on D-Bus"):
+            ifpeek.wifi_scan()
 
 
 # --- iwd backend ------------------------------------------------------------
@@ -224,23 +243,24 @@ class TestIwdBackend:
 
     def test_parses_and_derives_percent(self, monkeypatch):
         self._patch(monkeypatch)
-        assert scan._scan_iwd(None, None) == [
+        # No scan asked for, so none whose sweeps could have been heard.
+        assert scan._scan_iwd(None, None) == scan.WifiScan([
             scan.AccessPoint("Rupia-5GHz", None, None, -23, 100, "psk", True),
             scan.AccessPoint("Redmi", None, None, -63, 74, "psk", False),  # 2*(-63+100)
-        ]
+        ], None)
 
     def test_interface_filter(self, monkeypatch):
         self._patch(monkeypatch)
-        assert len(scan._scan_iwd(None, "wlan0")) == 2
-        assert scan._scan_iwd(None, "wlan9") == []
+        assert len(scan._scan_iwd(None, "wlan0").access_points) == 2
+        assert scan._scan_iwd(None, "wlan9") == scan.WifiScan([], None)
 
     def test_no_station(self, monkeypatch):
         self._patch(monkeypatch, objects={"/": {"org.freedesktop.DBus.ObjectManager": {}}})
-        assert scan._scan_iwd(None, None) == []
+        assert scan._scan_iwd(None, None) == scan.WifiScan([], None)
 
     def test_station_without_device_name(self, monkeypatch):
         self._patch(monkeypatch, objects={"/iwd/0/9": {"net.connman.iwd.Station": {}}}, ordered=[])
-        assert scan._scan_iwd(None, None) == []
+        assert scan._scan_iwd(None, None) == scan.WifiScan([], None)
 
     def test_one_access_point_per_bss(self, monkeypatch):
         self._patch(
@@ -248,7 +268,7 @@ class TestIwdBackend:
             kernel={"aa:bb:cc:dd:ee:01": scan.KernelBss(5180, -30, "Rupia-5GHz")},
             connected="aa:bb:cc:dd:ee:01",
         )
-        assert scan._scan_iwd(None, "wlan0") == [
+        assert scan._scan_iwd(None, "wlan0").access_points == [
             # Second BSS of the same network, not in the cache: the network's signal, no frequency.
             # Both are at 100%, and -23 dBm is the stronger of the two readings.
             scan.AccessPoint("Rupia-5GHz", "aa:bb:cc:dd:ee:02", None, -23, 100, "psk", False),
@@ -260,7 +280,7 @@ class TestIwdBackend:
 
     def test_unknown_associated_bssid_marks_every_bss_connected(self, monkeypatch):
         self._patch(monkeypatch, objects=_IWD_OBJECTS_BSS, connected=None)
-        aps = scan._scan_iwd(None, None)
+        aps = scan._scan_iwd(None, None).access_points
         assert [ap.connected for ap in aps] == [True, True, False]
 
     def test_cached_bss_without_dbm_keeps_network_signal(self, monkeypatch):
@@ -268,7 +288,7 @@ class TestIwdBackend:
             monkeypatch, objects=_IWD_OBJECTS_BSS,
             kernel={"aa:bb:cc:dd:ee:02": scan.KernelBss(2412, None, None)},
         )
-        second = scan._scan_iwd(None, None)[1]
+        second = scan._scan_iwd(None, None).access_points[1]
         assert (second.bssid, second.frequency, second.signal_dbm) == ("aa:bb:cc:dd:ee:02", 2412, -23)
 
     def test_request_scan_tolerates_a_daemon_that_does_not_answer(self, no_sleep):
@@ -324,7 +344,9 @@ class TestIwdBackend:
         waits, swept = self._sweeps(monkeypatch, events, dumps)
         scanning = [_Reply((("b", True),))] * 7 + [_Reply((("b", False),))]
         conn = _SeqConn([_Reply(()), *scanning])
-        heard = scan._iwd_request_scan(conn, "/iwd/0/4", "wlan0")
+        heard, covered = scan._iwd_request_scan(conn, "/iwd/0/4", "wlan0")
+        # Every sweep of this card that finished, and not the other card's.
+        assert covered == frozenset(first + second + third)
         assert heard == {
             # 36 dB apart, and the later reading is the wrong one: it is what
             # the cache held when the scan ended, and what used to be returned.
@@ -358,17 +380,41 @@ class TestIwdBackend:
         waits, swept = self._sweeps(monkeypatch, None, dumps)
         conn = _SeqConn([_Reply(()), _Reply((("b", True),)), _Reply((("b", True),)),
                          _Reply((("b", False),))])
-        assert scan._iwd_request_scan(conn, "/iwd/0/4", "wlan0") == {
+        # And nothing to say what was swept, either.
+        assert scan._iwd_request_scan(conn, "/iwd/0/4", "wlan0") == ({
             "aa:00:00:00:00:01": scan.KernelBss(2462, -93, None, heard=13.75),
             "bb:00:00:00:00:02": scan.KernelBss(5180, -60, None, heard=12.0),
-        }
+        }, None)
         assert swept == [(), ()] and waits == []
+
+    def test_request_scan_claims_nothing_of_a_sweep_that_was_aborted(self, monkeypatch):
+        # Aborted in the 5 GHz band. The kernel names the frequencies the sweep
+        # was asked for and not how far it got: what it heard is read all the
+        # same, and none of it as heard on its own channel, nor its frequencies
+        # as swept.
+        first, second = (2412, 2437, 2462), (5180, 5745)
+        dumps = [
+            (10.5, [_entry("aa:00:00:00:00:01", 2437, -60, 250)]),
+            (12.0, [_entry("bb:00:00:00:00:02", 5180, -70, 500)]),
+        ]
+        events = _Events(
+            _announcement(_TRIGGERED, first), _announcement(_RESULTS, first),
+            _announcement(_TRIGGERED, second), _announcement(_ABORTED, second),
+        )
+        waits, swept = self._sweeps(monkeypatch, events, dumps)
+        scanning = [_Reply((("b", True),))] * 4 + [_Reply((("b", False),))]
+        conn = _SeqConn([_Reply(()), *scanning])
+        assert scan._iwd_request_scan(conn, "/iwd/0/4", "wlan0") == ({
+            "aa:00:00:00:00:01": scan.KernelBss(2437, -60, None, heard=10.25, on_channel=True),
+            "bb:00:00:00:00:02": scan.KernelBss(5180, -70, None, heard=11.5),
+        }, frozenset(first))
+        assert swept == [frozenset(first), ()]
 
     def test_request_scan_without_a_device_only_waits(self, monkeypatch, no_sleep):
         monkeypatch.setattr(scan, "_scan_events", lambda device: pytest.fail("listened"))
         monkeypatch.setattr(scan, "_kernel_scan_results", lambda *args: pytest.fail("read"))
         conn = _SeqConn([_Reply(()), _Reply((("b", True),)), _Reply((("b", False),))])
-        assert scan._iwd_request_scan(conn, "/iwd/0/4") == {}
+        assert scan._iwd_request_scan(conn, "/iwd/0/4") == ({}, None)
 
     def test_request_scan_gives_up_waiting_after_the_timeout(self, monkeypatch, no_sleep):
         monkeypatch.setattr(scan, "_scan_events", lambda device: (None, None))
@@ -376,14 +422,15 @@ class TestIwdBackend:
         clock = iter([0.0, 1.0, 100.0])
         monkeypatch.setattr(scan, "monotonic", lambda: next(clock))
         conn = _SeqConn([_Reply(()), _Reply((("b", True),)), _Reply((("b", True),))])
-        assert scan._iwd_request_scan(conn, "/iwd/0/4", "wlan0") == {}
+        assert scan._iwd_request_scan(conn, "/iwd/0/4", "wlan0") == ({}, None)
         assert len(conn.sent) == 3  # the flag never dropped, and it stopped asking
 
     def test_request_scan_closes_its_socket_when_the_daemon_refuses(self, monkeypatch):
         events = _Events()
         monkeypatch.setattr(scan, "_scan_events", lambda device: (events, 4))
         conn = _SeqConn([_Reply(("net.connman.iwd.Busy",), MessageType.error)])
-        assert scan._iwd_request_scan(conn, "/iwd/0/4", "wlan0") == {}
+        # Listened to, and nothing swept: the view is the one from before.
+        assert scan._iwd_request_scan(conn, "/iwd/0/4", "wlan0") == ({}, frozenset())
         assert events.closed
 
     def test_fresh_requests_a_scan_and_rereads_objects(self, monkeypatch):
@@ -391,10 +438,12 @@ class TestIwdBackend:
         calls = []
         reads = []
         monkeypatch.setattr(
-            scan, "_iwd_request_scan", lambda conn, path, device: calls.append((path, device)) or {}
+            scan, "_iwd_request_scan",
+            lambda conn, path, device: calls.append((path, device)) or ({}, frozenset({2412, 5180})),
         )
         monkeypatch.setattr(scan, "_get_managed_objects", lambda conn: reads.append(1) or _IWD_OBJECTS)
-        assert len(scan._scan_iwd(None, None, fresh=True)) == 2
+        found = scan._scan_iwd(None, None, fresh=True)
+        assert len(found.access_points) == 2 and found.swept == {2412, 5180}
         assert calls == [("/iwd/0/4", "wlan0")] and len(reads) == 2
 
     def test_fresh_without_station_does_not_scan(self, monkeypatch):
@@ -402,7 +451,7 @@ class TestIwdBackend:
         monkeypatch.setattr(
             scan, "_iwd_request_scan", lambda conn, path, device: pytest.fail("scan requested")
         )
-        assert scan._scan_iwd(None, None, fresh=True) == []
+        assert scan._scan_iwd(None, None, fresh=True) == scan.WifiScan([], None)
 
     def test_fresh_keeps_what_every_sweep_heard_and_says_when(self, monkeypatch):
         # iwd scans in sweeps, and each one, finishing, clears from the kernel's
@@ -422,10 +471,14 @@ class TestIwdBackend:
             # The card's own access point, heard a moment ago: that one.
             "aa:bb:cc:dd:ee:02": scan.KernelBss(5180, -31, "Rupia-5GHz", heard=99.75, on_channel=True),
         }
-        monkeypatch.setattr(scan, "_iwd_request_scan", lambda conn, path, device: dict(during))
+        monkeypatch.setattr(
+            scan, "_iwd_request_scan", lambda conn, path, device: (dict(during), frozenset({2462, 5180}))
+        )
         monkeypatch.setattr(scan, "_kernel_scan_results", lambda iface: at_the_end)
         monkeypatch.setattr(scan, "monotonic", lambda: 100.0)
-        assert scan._scan_iwd(None, "wlan0", fresh=True) == [
+        found = scan._scan_iwd(None, "wlan0", fresh=True)
+        assert found.swept == {2462, 5180}
+        assert found.access_points == [
             scan.AccessPoint("Rupia-5GHz", "aa:bb:cc:dd:ee:02", 5180, -31, 100, "psk", True, 250),
             # Each BSS of the network at its own signal and not at the network's
             # -23, and this one as its own channel's sweep heard it, three and a
@@ -441,7 +494,7 @@ class TestIwdBackend:
             kernel={"aa:bb:cc:dd:ee:01": scan.KernelBss(5180, -30, "Rupia-5GHz", heard=58.0)},
         )
         monkeypatch.setattr(scan, "monotonic", lambda: 100.0)
-        ages = {ap.bssid: ap.seen_ms_ago for ap in scan._scan_iwd(None, "wlan0")}
+        ages = {ap.bssid: ap.seen_ms_ago for ap in scan._scan_iwd(None, "wlan0").access_points}
         assert ages == {"aa:bb:cc:dd:ee:01": 42000, "aa:bb:cc:dd:ee:02": None, None: None}
 
     def test_bss_by_network(self):
@@ -456,7 +509,7 @@ class TestIwdBackend:
 
     def test_request_scan_tolerates_a_refusal(self, no_sleep):
         conn = _SeqConn([_Reply(("net.connman.iwd.Busy",), MessageType.error)])
-        scan._iwd_request_scan(conn, "/iwd/0/4")
+        assert scan._iwd_request_scan(conn, "/iwd/0/4") == ({}, None)
         assert len(conn.sent) == 1
 
 
@@ -499,10 +552,11 @@ class TestNetworkManagerBackend:
             },
         )
         # eth0 skipped (not wifi); ordered by percent desc; strong is the active AP.
-        assert scan._scan_networkmanager(None, None) == [
+        # No scan asked for, so nothing said of what was swept.
+        assert scan._scan_networkmanager(None, None) == scan.WifiScan([
             scan.AccessPoint("MyNet", "aa:bb:cc:dd:ee:ff", 5200, None, 80, "psk", True),
             scan.AccessPoint("Far", "11:22:33:44:55:66", 2412, None, 20, "open", False),
-        ]
+        ], None)
 
     def test_interface_filter_excludes_non_matching(self, monkeypatch):
         self._patch(
@@ -514,7 +568,7 @@ class TestNetworkManagerBackend:
             ap_props={"/ap/a": {"Ssid": ("ay", b"A"), "Strength": ("y", 50),
                                 "WpaFlags": ("u", 0), "RsnFlags": ("u", 0)}},
         )
-        assert scan._scan_networkmanager(None, "wlan9") == []
+        assert scan._scan_networkmanager(None, "wlan9") == scan.WifiScan([], None)
 
     def test_kernel_cache_completes_dbm(self, monkeypatch):
         self._patch(
@@ -529,7 +583,7 @@ class TestNetworkManagerBackend:
         )
         # NetworkManager writes the address in capitals. It comes out in lower
         # case, as from the other two backends: one access point is one string.
-        assert scan._scan_networkmanager(None, None) == [
+        assert scan._scan_networkmanager(None, None).access_points == [
             scan.AccessPoint("A", "aa:bb:cc:dd:ee:ff", 2412, -67, 50, "open", False),
         ]
 
@@ -549,9 +603,8 @@ class TestNetworkManagerBackend:
             kernel={"aa:bb:cc:dd:ee:ff": scan.KernelBss(2412, -67, "A", heard=98.8)},
         )
         monkeypatch.setattr(scan, "monotonic", lambda: 100.0)
-        assert [(ap.ssid, ap.seen_ms_ago) for ap in scan._scan_networkmanager(None, None)] == [
-            ("A", 1200), ("B", None),
-        ]
+        found = scan._scan_networkmanager(None, None).access_points
+        assert [(ap.ssid, ap.seen_ms_ago) for ap in found] == [("A", 1200), ("B", None)]
 
     def test_a_wep_network_is_not_an_open_one(self, monkeypatch):
         # WEP is in neither WpaFlags nor RsnFlags, only in the privacy bit of
@@ -572,7 +625,7 @@ class TestNetworkManagerBackend:
                             "WpaFlags": ("u", 0), "RsnFlags": ("u", 0x8 | 0x80 | 0x400)},
             },
         )
-        found = {ap.ssid: ap.security for ap in scan._scan_networkmanager(None, None)}
+        found = {ap.ssid: ap.security for ap in scan._scan_networkmanager(None, None).access_points}
         assert found == {"Vieja": "wep", "Plaza": "open", "Nueva": "psk"}
 
     def test_none_reads_the_first_wifi_device_and_only_that_one(self, monkeypatch):
@@ -592,8 +645,8 @@ class TestNetworkManagerBackend:
             ap_lists={"/dev/wlan0": ["/ap/0"], "/dev/wlan1": ["/ap/1"]},
             ap_props={"/ap/0": {**ap, "Strength": ("y", 70)}, "/ap/1": {**ap, "Strength": ("y", 60)}},
         )
-        assert [a.signal_percent for a in scan._scan_networkmanager(None, None)] == [70]
-        assert [a.signal_percent for a in scan._scan_networkmanager(None, "wlan1")] == [60]
+        assert [a.signal_percent for a in scan._scan_networkmanager(None, None).access_points] == [70]
+        assert [a.signal_percent for a in scan._scan_networkmanager(None, "wlan1").access_points] == [60]
 
     def test_device_without_interface_name(self, monkeypatch):
         self._patch(
@@ -604,7 +657,7 @@ class TestNetworkManagerBackend:
             ap_lists={"/dev/x": []},
             ap_props={},
         )
-        assert scan._scan_networkmanager(None, None) == []
+        assert scan._scan_networkmanager(None, None) == scan.WifiScan([], None)
 
     def test_fresh_requests_a_scan_of_the_wifi_device_it_reads(self, monkeypatch):
         self._patch(
@@ -619,9 +672,14 @@ class TestNetworkManagerBackend:
             ap_props={},
         )
         calls = []
-        monkeypatch.setattr(scan, "_nm_request_scan", lambda conn, dev: calls.append(dev))
-        assert scan._scan_networkmanager(None, None, fresh=True) == []
-        assert calls == ["/dev/wlan0"]
+        monkeypatch.setattr(
+            scan, "_nm_request_scan",
+            lambda conn, dev, device: calls.append((dev, device)) or frozenset({2412, 5180}),
+        )
+        assert scan._scan_networkmanager(None, None, fresh=True) == scan.WifiScan(
+            [], frozenset({2412, 5180})
+        )
+        assert calls == [("/dev/wlan0", "wlan0")]
 
     def test_request_scan_waits_for_last_scan_to_move(self, no_sleep):
         conn = _SeqConn([
@@ -630,8 +688,27 @@ class TestNetworkManagerBackend:
             _Reply((("x", 10),)),   # unchanged
             _Reply((("x", 11),)),   # moved
         ])
-        scan._nm_request_scan(conn, "/dev/wlan0")
+        # No card to listen on, so nothing to say what was swept.
+        assert scan._nm_request_scan(conn, "/dev/wlan0") is None
         assert len(conn.sent) == 4
+
+    def test_request_scan_says_what_the_kernel_swept_meanwhile(self, monkeypatch):
+        # Under NetworkManager it is wpa_supplicant that scans, every channel in
+        # one go, and the kernel announces it as it does any other sweep.
+        events = _Events(
+            _announcement(_TRIGGERED, (2412, 5180)), _announcement(_RESULTS, (2412, 5180)),
+        )
+        monkeypatch.setattr(scan, "_scan_events", lambda device: (events, 4))
+        monkeypatch.setattr(scan, "select", lambda r, w, x, timeout: (list(r), [], []))
+        conn = _SeqConn([
+            _Reply((("x", 10),)),   # LastScan before
+            _Reply(()),             # RequestScan
+            _Reply((("x", 10),)),   # unchanged: the sweep begins
+            _Reply((("x", 10),)),   # unchanged: the sweep is over
+            _Reply((("x", 11),)),   # moved
+        ])
+        assert scan._nm_request_scan(conn, "/dev/wlan0", "wlan0") == {2412, 5180}
+        assert events.closed
 
     def test_request_scan_tolerates_a_refusal(self, no_sleep):
         conn = _SeqConn([_Reply(("nope",), MessageType.error)])
@@ -676,10 +753,11 @@ class TestWpaSupplicantBackend:
             },
         )
         # Signal is dBm (like iwd): -40 -> 100%, -80 -> 40%. Strong is CurrentBSS.
-        assert scan._scan_wpa_supplicant(None, None) == [
+        # No scan asked for, so nothing said of what was swept.
+        assert scan._scan_wpa_supplicant(None, None) == scan.WifiScan([
             scan.AccessPoint("MyNet", "aa:bb:cc:dd:ee:ff", 5200, -40, 100, "psk", True),
             scan.AccessPoint("Open", "11:22:33:44:55:66", 2412, -80, 40, "open", False),
-        ]
+        ], None)
 
     def test_the_kernel_says_when_each_was_heard_and_nothing_else(self, monkeypatch):
         # wpa_supplicant gives the frequency and the dBm itself, and those stay
@@ -711,7 +789,7 @@ class TestWpaSupplicantBackend:
             },
         )
         monkeypatch.setattr(scan, "monotonic", lambda: 100.0)
-        assert scan._scan_wpa_supplicant(None, None) == [
+        assert scan._scan_wpa_supplicant(None, None).access_points == [
             scan.AccessPoint("MyNet", "aa:bb:cc:dd:ee:ff", 5200, -40, 100, "open", False, 1000),
             scan.AccessPoint("Gone", "77:88:99:aa:bb:cc", 2437, -80, 40, "open", False, None),
             scan.AccessPoint("Mute", "11:22:33:44:55:66", 2412, None, 0, "open", False, 2500),
@@ -730,8 +808,9 @@ class TestWpaSupplicantBackend:
                                      "RSN": ("a{sv}", {"KeyMgmt": ("as", ["wpa-eap"])}),
                                      "WPA": ("a{sv}", {}), "Privacy": ("b", True)}},
         )
-        assert scan._scan_wpa_supplicant(None, "wlan9") == []  # no matching interface
-        assert scan._scan_wpa_supplicant(None, "wlan0") == [
+        # No matching interface.
+        assert scan._scan_wpa_supplicant(None, "wlan9") == scan.WifiScan([], None)
+        assert scan._scan_wpa_supplicant(None, "wlan0").access_points == [
             scan.AccessPoint("Corp", None, None, -55, 90, "8021x", False),
         ]
 
@@ -747,9 +826,12 @@ class TestWpaSupplicantBackend:
         monkeypatch.setattr(scan, "_get_all_props", fake_get_all)
         monkeypatch.setattr(scan, "_kernel_scan_results", lambda iface: {})
         calls = []
-        monkeypatch.setattr(scan, "_wpas_request_scan", lambda conn, path: calls.append(path))
-        assert scan._scan_wpa_supplicant(None, None, fresh=True) == []
-        assert calls == ["/iface/0"]
+        monkeypatch.setattr(
+            scan, "_wpas_request_scan",
+            lambda conn, path, device: calls.append((path, device)) or frozenset({2412}),
+        )
+        assert scan._scan_wpa_supplicant(None, None, fresh=True) == scan.WifiScan([], frozenset({2412}))
+        assert calls == [("/iface/0", "wlan0")]
         assert reads.count(f"{scan._WPAS}.Interface") == 2
 
     def test_none_reads_the_first_interface_and_only_that_one(self, monkeypatch):
@@ -766,18 +848,37 @@ class TestWpaSupplicantBackend:
             },
             bss_props={"/bss/0": bss(b"Casa", -60), "/bss/1": bss(b"Casa", -70)},
         )
-        assert [a.signal_dbm for a in scan._scan_wpa_supplicant(None, None)] == [-60]
-        assert [a.signal_dbm for a in scan._scan_wpa_supplicant(None, "wlan1")] == [-70]
+        assert [a.signal_dbm for a in scan._scan_wpa_supplicant(None, None).access_points] == [-60]
+        assert [a.signal_dbm for a in scan._scan_wpa_supplicant(None, "wlan1").access_points] == [-70]
 
     def test_request_scan_waits_for_scanning_to_drop(self, no_sleep):
         conn = _SeqConn([_Reply(()), _Reply((("b", True),)), _Reply((("b", False),))])
-        scan._wpas_request_scan(conn, "/iface/0")
+        # No card to listen on, so nothing to say what was swept.
+        assert scan._wpas_request_scan(conn, "/iface/0") is None
         assert len(conn.sent) == 3
 
-    def test_request_scan_tolerates_a_refusal(self, no_sleep):
+    def test_request_scan_says_what_the_kernel_swept_meanwhile(self, monkeypatch):
+        # A scan of some channels only, which wpa_supplicant can be asked for:
+        # the kernel names those, and only those are swept.
+        events = _Events(_announcement(_TRIGGERED, (2412, 2462)), _announcement(_RESULTS, (2412, 2462)))
+        monkeypatch.setattr(scan, "_scan_events", lambda device: (events, 4))
+        monkeypatch.setattr(scan, "select", lambda r, w, x, timeout: (list(r), [], []))
+        conn = _SeqConn([
+            _Reply(()),               # Scan
+            _Reply((("b", True),)),   # the sweep begins
+            _Reply((("b", True),)),   # the sweep is over
+            _Reply((("b", False),)),  # and the flag drops
+        ])
+        assert scan._wpas_request_scan(conn, "/iface/0", "wlan0") == {2412, 2462}
+        assert events.closed
+
+    def test_request_scan_tolerates_a_refusal(self, monkeypatch):
+        events = _Events()
+        monkeypatch.setattr(scan, "_scan_events", lambda device: (events, 4))
         conn = _SeqConn([_Reply(("busy",), MessageType.error)])
-        scan._wpas_request_scan(conn, "/iface/0")
-        assert len(conn.sent) == 1
+        # Listened to, and nothing swept: the view is the one from before.
+        assert scan._wpas_request_scan(conn, "/iface/0", "wlan0") == frozenset()
+        assert len(conn.sent) == 1 and events.closed
 
 
 # --- pure helpers & thin D-Bus adapters -------------------------------------
@@ -883,6 +984,14 @@ class TestHelpers:
         clock = iter([0.0, 0.0, 0.1, 100.0])
         monkeypatch.setattr(scan, "monotonic", lambda: next(clock))
         assert scan._wait_until(lambda: False, timeout=1.0) is False
+
+    def test_wait_until_spends_the_wait_as_it_is_told(self, monkeypatch):
+        monkeypatch.setattr(scan, "sleep", lambda seconds: pytest.fail("slept"))
+        clock = iter([0.0, 0.0, 100.0])
+        monkeypatch.setattr(scan, "monotonic", lambda: next(clock))
+        pauses = []
+        assert scan._wait_until(lambda: False, timeout=1.0, pause=pauses.append) is False
+        assert pauses == [scan._POLL_INTERVAL]
 
     def test_connected_bssid(self, monkeypatch):
         monkeypatch.setattr(scan, "access_point_mac_address", lambda iface: "AA:BB:CC:DD:EE:FF")
@@ -1102,8 +1211,11 @@ class TestScanAnnouncements:
     def test_sweep_over_reads_what_was_swept_and_on_which_card(self):
         swept = (2412, 2437, 2462)
         assert scan._sweep_over(_announcement(_RESULTS, swept), 4) == frozenset(swept)
-        # Aborted: what it heard before that is in the cache all the same.
-        assert scan._sweep_over(_announcement(_ABORTED, swept), 4) == frozenset(swept)
+        # Aborted: over, and what it heard is in the cache all the same, but the
+        # frequencies named are the ones it was asked to sweep and not the ones
+        # it got to, so none of them is claimed.
+        assert scan._sweep_over(_announcement(_ABORTED, swept), 4) == frozenset()
+        assert scan._sweep_over(_announcement(_ABORTED, swept, index=7), 4) is None
         # A kernel that flags an attribute made of attributes says the same.
         assert scan._sweep_over(_announcement(_RESULTS, swept, nested=_NESTED), 4) == frozenset(swept)
         # A sweep starting is not one finishing, and another card's is not this one's.
@@ -1235,3 +1347,11 @@ class TestScanRealSmoke:
             assert isinstance(ap.signal_percent, int)
             assert ap.signal_dbm is None or isinstance(ap.signal_dbm, int)
             assert ap.seen_ms_ago is None or ap.seen_ms_ago >= 0
+
+    def test_the_view_as_it_stands_says_nothing_of_what_was_swept(self):
+        # No scan is asked for, so there is none whose sweeps could be heard.
+        try:
+            found = ifpeek.wifi_scan()
+        except Exception:
+            pytest.skip("no reachable Wi-Fi daemon")
+        assert isinstance(found.access_points, list) and found.swept is None

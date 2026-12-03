@@ -30,6 +30,13 @@ a network has several access points is that of one of them. So the cache is read
 as each sweep finishes, which the kernel announces, and each access point keeps
 the reading taken while its own channel was being swept, together with when that
 was (``seen_ms_ago``).
+
+The same announcements say which frequencies each sweep covered, and
+`wifi_scan` returns them beside the access points (``swept``). An access point
+on one of them that is not in the list was listened for and not heard, which
+cannot be said of one on a frequency that was not swept: a scan of some channels
+only, or a card with no 5 GHz, does not hear what is on the others, and missing
+from its list is then no sign of being gone.
 """
 
 from select import select
@@ -86,10 +93,9 @@ _GENL_HEADER = 4
 _NLA_TYPE_MASK = 0x3FFF       # an attribute's type, without the two flags above it
 _ATTR_IFINDEX = 3             # NL80211_ATTR_IFINDEX
 _ATTR_SCAN_FREQUENCIES = 44   # NL80211_ATTR_SCAN_FREQUENCIES
-_SWEEP_OVER = (
-    NL80211_NAMES["NL80211_CMD_NEW_SCAN_RESULTS"],
-    NL80211_NAMES["NL80211_CMD_SCAN_ABORTED"],
-)
+_SWEEP_DONE = NL80211_NAMES["NL80211_CMD_NEW_SCAN_RESULTS"]
+_SWEEP_ABORTED = NL80211_NAMES["NL80211_CMD_SCAN_ABORTED"]
+_SWEEP_OVER = (_SWEEP_DONE, _SWEEP_ABORTED)
 _BSS_ASSOCIATED = 1           # NL80211_BSS_STATUS_ASSOCIATED
 
 
@@ -121,6 +127,29 @@ class AccessPoint(NamedTuple):
     security: str
     connected: bool
     seen_ms_ago: int | None = None
+
+
+class WifiScan(NamedTuple):
+    """What `wifi_scan` found: the access points, and where it listened for them.
+
+    ``access_points`` is what `scan_access_points` returns. ``swept`` is the
+    frequencies, in MHz, the kernel announced as swept on the interface while
+    the call waited for its scan. An access point on one of them that is not
+    among ``access_points`` was listened for and not heard. One on a frequency
+    that is not in it was not listened for at all, which is what a scan of some
+    channels only, or a card with no 5 GHz, does to everything on the others.
+
+    Nothing is in it that was not swept. A sweep that was aborted adds nothing,
+    since the kernel names the frequencies it was asked to sweep and not how far
+    it got, and neither does one whose announcement was lost: ``swept`` can fall
+    short of what was swept, and never goes over. It is None where that cannot
+    be told: without ``fresh=True``, since no scan is asked for and the daemon's
+    view comes from scans the call did not see, and where the kernel cannot be
+    listened to. An empty set is a scan that was listened to and swept nothing,
+    which is what a refused one is: the daemon answers with its view from before.
+    """
+    access_points: list[AccessPoint]
+    swept: frozenset[int] | None
 
 
 class KernelBss(NamedTuple):
@@ -158,10 +187,24 @@ def scan_access_points(interface: str | None = None, fresh: bool = False) -> lis
     :param fresh: trigger a new scan before reading the results.
 
     """
+    return wifi_scan(interface, fresh).access_points
+
+
+def wifi_scan(interface: str | None = None, fresh: bool = False) -> WifiScan:
+    """
+    The access points `scan_access_points` returns, and the frequencies their
+    scan swept (see `WifiScan`).
+
+    With ``fresh=True`` the kernel is listened to while the scan goes on, and
+    as each sweep finishes it says which frequencies the sweep covered. Without
+    it no scan is asked for, and ``swept`` is None.
+
+    :param interface: as for `scan_access_points`.
+    :param fresh: as for `scan_access_points`.
+
+    """
     if not _HAVE_JEEPNEY:  # pragma: no cover - only without the scan extra
-        raise RuntimeError(
-            "scan_access_points() needs the 'scan' extra: uv add 'ifpeek[scan]'"
-        )
+        raise RuntimeError("Scanning needs the 'scan' extra: uv add 'ifpeek[scan]'")
 
     conn = open_dbus_connection(bus="SYSTEM")
     try:
@@ -172,7 +215,7 @@ def scan_access_points(interface: str | None = None, fresh: bool = False) -> lis
         if _name_has_owner(conn, _WPAS):
             return _scan_wpa_supplicant(conn, interface, fresh)
         raise RuntimeError(
-            "scan_access_points() needs a Wi-Fi daemon on D-Bus, but none of iwd "
+            "Scanning needs a Wi-Fi daemon on D-Bus, but none of iwd "
             "(net.connman.iwd), NetworkManager (org.freedesktop.NetworkManager), or "
             "wpa_supplicant (fi.w1.wpa_supplicant1) is running."
         )
@@ -254,14 +297,15 @@ def _strongest_first(access_points):
     )
 
 
-def _wait_until(done, timeout=_SCAN_TIMEOUT, interval=_POLL_INTERVAL):
+def _wait_until(done, timeout=_SCAN_TIMEOUT, interval=_POLL_INTERVAL, pause=None):
     """ Poll `done()` until it is true or `timeout` seconds pass. Returns whether
-    it became true. """
+    it became true. Between two polls it sleeps, or calls `pause(interval)`,
+    which is how the wait is spent listening to the kernel instead. """
     deadline = monotonic() + timeout
     while not done():
         if monotonic() >= deadline:
             return False
-        sleep(interval)
+        (pause or sleep)(interval)
     return True
 
 
@@ -405,7 +449,13 @@ def _scan_events(interface):
 def _sweep_over(data, index):
     """ What a datagram from nl80211's scan group says is over on the interface
     of index `index`: the frequencies, in MHz, of the sweep that finished there.
-    None when it says anything else: a sweep starting, or one on another card. """
+    None when it says anything else: a sweep starting, or one on another card.
+
+    A sweep that was aborted is over too, and what it heard is in the cache all
+    the same, but how far it got is not said. The frequencies the kernel names
+    are the ones it was asked to sweep, and of an aborted scan <linux/nl80211.h>
+    promises only that "partial scan results may be available". So it comes
+    back with none of them, as an announcement that names none does. """
     if len(data) <= _NLMSG_HEADER or data[_NLMSG_HEADER] not in _SWEEP_OVER:
         return None
     interface, frequencies = None, set()
@@ -424,7 +474,9 @@ def _sweep_over(data, index):
                 unpack_from("=I", data, inner + 4)[0] for inner in range(offset + 4, end - 7, 8)
             )
         offset += (length + 3) & ~3
-    return frozenset(frequencies) if interface == index else None
+    if interface != index:
+        return None
+    return frozenset(frequencies) if data[_NLMSG_HEADER] == _SWEEP_DONE else frozenset()
 
 
 def _sweep_finished(events, index, timeout):
@@ -445,6 +497,38 @@ def _sweep_finished(events, index, timeout):
         # to find out what.
         return frozenset()
     return _sweep_over(data, index)
+
+
+class _Sweeps:
+    """ One card's sweeps, listened to for as long as a scan is waited for, and
+    the frequencies the finished ones covered.
+
+    Opened before the scan is asked for, so that none of its sweeps can finish
+    unheard, and closed when the wait is over. ``swept`` is what
+    `WifiScan.swept` says, and None where the kernel cannot be listened to:
+    with no card named, or no socket to be had. """
+
+    def __init__(self, device):
+        self.events, self.index = _scan_events(device) if device else (None, None)
+        self._covered = set()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        if self.events is not None:
+            self.events.close()
+
+    def wait(self, timeout):
+        """ `_sweep_finished` on this card, keeping what the sweep covered. """
+        over = _sweep_finished(self.events, self.index, timeout)
+        if over:
+            self._covered |= over
+        return over
+
+    @property
+    def swept(self):
+        return None if self.events is None else frozenset(self._covered)
 
 
 def _mbm_to_dbm(value):
@@ -495,11 +579,11 @@ def _scan_iwd(conn, interface, fresh=False):
     objects = _get_managed_objects(conn)
     station_path = _select_iwd_station(objects, interface)
     if station_path is None:
-        return []
+        return WifiScan([], None)
     device = _prop(objects.get(station_path, {}).get(f"{_IWD}.Device", {}), "Name")
-    heard = {}
+    heard, swept = {}, None
     if fresh:
-        heard = _iwd_request_scan(conn, station_path, device)
+        heard, swept = _iwd_request_scan(conn, station_path, device)
         objects = _get_managed_objects(conn)  # BSS objects are rebuilt after a scan
     if device:
         # And once at the end, scan or no scan: the cache as it stands, which
@@ -507,7 +591,7 @@ def _scan_iwd(conn, interface, fresh=False):
         # whatever the kernel's announcements did not bring.
         _keep_best(heard, _kernel_scan_results(device))
     ordered = _get_ordered_networks(conn, station_path)
-    return _iwd_access_points(
+    access_points = _iwd_access_points(
         ordered,
         objects,
         _iwd_bss_by_network(objects),
@@ -515,6 +599,7 @@ def _scan_iwd(conn, interface, fresh=False):
         _connected_bssid(device) if device else None,
         monotonic(),
     )
+    return WifiScan(access_points, swept)
 
 
 def _get_managed_objects(conn):
@@ -531,8 +616,9 @@ def _get_ordered_networks(conn, station_path):
 
 def _iwd_request_scan(conn, station_path, device=None):
     """ Ask iwd to scan, wait until its Scanning flag drops, and return what the
-    kernel heard on `device` meanwhile, {bssid: KernelBss} (best effort: a
-    refused request or a timeout just means the current view is used).
+    kernel heard on `device` meanwhile, {bssid: KernelBss}, with the frequencies
+    it said were swept, as `WifiScan.swept` has them (best effort: a refused
+    request or a timeout just means the current view is used).
 
     The cache is read each time the kernel says a sweep is over: it then holds
     that sweep whole, and goes on holding it until the next one is over. Where
@@ -542,26 +628,23 @@ def _iwd_request_scan(conn, station_path, device=None):
     was of, so there the later of two readings is the one kept. """
     heard = {}
     station = DBusAddress(station_path, bus_name=_IWD, interface=f"{_IWD}.Station")
-    events, index = _scan_events(device) if device else (None, None)
-    try:
-        _call(conn, new_method_call(station, "Scan"))
-        deadline = monotonic() + _SCAN_TIMEOUT
-        wait = _POLL_INTERVAL
-        while _get_prop(conn, _IWD, station_path, f"{_IWD}.Station", "Scanning"):
-            if monotonic() >= deadline:
-                break
-            swept = _sweep_finished(events, index, wait)
-            if device and (swept is not None or events is None):
-                _keep_best(heard, _kernel_scan_results(device, swept or ()))
-            # iwd drops its flag a moment after the kernel announces the last
-            # sweep, so after an announcement the flag is looked at again soon.
-            wait = _POLL_INTERVAL if swept is None else _SETTLE_INTERVAL
-    except RuntimeError:
-        pass
-    finally:
-        if events is not None:
-            events.close()
-    return heard
+    with _Sweeps(device) as sweeps:
+        try:
+            _call(conn, new_method_call(station, "Scan"))
+            deadline = monotonic() + _SCAN_TIMEOUT
+            wait = _POLL_INTERVAL
+            while _get_prop(conn, _IWD, station_path, f"{_IWD}.Station", "Scanning"):
+                if monotonic() >= deadline:
+                    break
+                over = sweeps.wait(wait)
+                if device and (over is not None or sweeps.events is None):
+                    _keep_best(heard, _kernel_scan_results(device, over or ()))
+                # iwd drops its flag a moment after the kernel announces the last
+                # sweep, so after an announcement the flag is looked at again soon.
+                wait = _POLL_INTERVAL if over is None else _SETTLE_INTERVAL
+        except RuntimeError:
+            pass
+    return heard, sweeps.swept
 
 
 def _select_iwd_station(objects, interface):
@@ -629,8 +712,7 @@ def _scan_networkmanager(conn, interface, fresh=False):
         name = _prop(dev, "Interface")
         if interface is not None and name != interface:
             continue
-        if fresh:
-            _nm_request_scan(conn, dev_path)
+        swept = _nm_request_scan(conn, dev_path, name) if fresh else None
         wireless = _get_all_props(conn, _NM, dev_path, f"{_NM}.Device.Wireless")
         active = _prop(wireless, "ActiveAccessPoint")
         found = []
@@ -640,10 +722,9 @@ def _scan_networkmanager(conn, interface, fresh=False):
         # One device, the one asked for or the first Wi-Fi one, as the iwd
         # backend does. Every device used to be read and their lists put
         # together, so with two cards each access point was there twice.
-        return _strongest_first(
-            _fill_from_kernel(found, _kernel_scan_results(name) if name else {}, monotonic())
-        )
-    return []
+        kernel = _kernel_scan_results(name) if name else {}
+        return WifiScan(_strongest_first(_fill_from_kernel(found, kernel, monotonic())), swept)
+    return WifiScan([], None)
 
 
 def _nm_get_devices(conn):
@@ -656,17 +737,24 @@ def _nm_get_access_points(conn, dev_path):
     return _call(conn, new_method_call(wireless, "GetAllAccessPoints"))[0]
 
 
-def _nm_request_scan(conn, dev_path):
+def _nm_request_scan(conn, dev_path, device=None):
     """ Ask NetworkManager to scan the device and wait for LastScan to move
-    (best effort: NM refuses scans requested too soon after the previous one). """
+    (best effort: NM refuses scans requested too soon after the previous one),
+    listening to the kernel meanwhile. Returns the frequencies it said were
+    swept on `device`, as `WifiScan.swept` has them. """
     iface = f"{_NM}.Device.Wireless"
     wireless = DBusAddress(dev_path, bus_name=_NM, interface=iface)
-    try:
-        before = _get_prop(conn, _NM, dev_path, iface, "LastScan")
-        _call(conn, new_method_call(wireless, "RequestScan", "a{sv}", ({},)))
-        _wait_until(lambda: _get_prop(conn, _NM, dev_path, iface, "LastScan") != before)
-    except RuntimeError:
-        pass
+    with _Sweeps(device) as sweeps:
+        try:
+            before = _get_prop(conn, _NM, dev_path, iface, "LastScan")
+            _call(conn, new_method_call(wireless, "RequestScan", "a{sv}", ({},)))
+            _wait_until(
+                lambda: _get_prop(conn, _NM, dev_path, iface, "LastScan") != before,
+                pause=sweeps.wait,
+            )
+        except RuntimeError:
+            pass
+    return sweeps.swept
 
 
 def _nm_access_point(props, connected):
@@ -722,10 +810,12 @@ def _scan_wpa_supplicant(conn, interface, fresh=False):
     root = _get_all_props(conn, _WPAS, _WPAS_PATH, _WPAS)
     for iface_path in _prop(root, "Interfaces", []):
         iface = _get_all_props(conn, _WPAS, iface_path, f"{_WPAS}.Interface")
-        if interface is not None and _prop(iface, "Ifname") != interface:
+        name = _prop(iface, "Ifname")
+        if interface is not None and name != interface:
             continue
+        swept = None
         if fresh:
-            _wpas_request_scan(conn, iface_path)
+            swept = _wpas_request_scan(conn, iface_path, name)
             iface = _get_all_props(conn, _WPAS, iface_path, f"{_WPAS}.Interface")  # BSSs refreshed
         current = _prop(iface, "CurrentBSS")
         access_points = []
@@ -734,27 +824,33 @@ def _scan_wpa_supplicant(conn, interface, fresh=False):
             access_points.append(_wpas_access_point(bss, bss_path == current))
         # wpa_supplicant reports the frequency and the dBm itself. The kernel
         # is asked only for when it heard each of them.
-        name = _prop(iface, "Ifname")
         kernel = _kernel_scan_results(name) if name else {}
         now = monotonic()
         access_points = [
             ap._replace(seen_ms_ago=_ms_ago(kernel.get(ap.bssid), now)) for ap in access_points
         ]
         # One interface, the one asked for or the first, as the other backends do.
-        return _strongest_first(access_points)
-    return []
+        return WifiScan(_strongest_first(access_points), swept)
+    return WifiScan([], None)
 
 
-def _wpas_request_scan(conn, iface_path):
+def _wpas_request_scan(conn, iface_path, device=None):
     """ Ask wpa_supplicant for an active scan and wait for Scanning to drop
-    (best effort: a refused request just means the current view is used). """
+    (best effort: a refused request just means the current view is used),
+    listening to the kernel meanwhile. Returns the frequencies it said were
+    swept on `device`, as `WifiScan.swept` has them. """
     interface = f"{_WPAS}.Interface"
     iface = DBusAddress(iface_path, bus_name=_WPAS, interface=interface)
-    try:
-        _call(conn, new_method_call(iface, "Scan", "a{sv}", ({"Type": ("s", "active")},)))
-        _wait_until(lambda: not _get_prop(conn, _WPAS, iface_path, interface, "Scanning"))
-    except RuntimeError:
-        pass
+    with _Sweeps(device) as sweeps:
+        try:
+            _call(conn, new_method_call(iface, "Scan", "a{sv}", ({"Type": ("s", "active")},)))
+            _wait_until(
+                lambda: not _get_prop(conn, _WPAS, iface_path, interface, "Scanning"),
+                pause=sweeps.wait,
+            )
+        except RuntimeError:
+            pass
+    return sweeps.swept
 
 
 def _wpas_access_point(bss, connected):
