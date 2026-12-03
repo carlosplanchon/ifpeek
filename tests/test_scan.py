@@ -19,6 +19,7 @@ import ifpeek
 from ifpeek import scan
 
 from jeepney import MessageType
+from jeepney.low_level import HeaderFields
 
 
 class _Header:
@@ -159,16 +160,57 @@ class TestDispatch:
     def test_uses_iwd_when_present(self, monkeypatch):
         self._detect(monkeypatch, iwd=True)
         monkeypatch.setattr(
-            scan, "_scan_iwd", lambda conn, iface, fresh=False: scan.WifiScan(["iwd-result", fresh], None)
+            scan,
+            "_scan_iwd",
+            lambda conn, iface, fresh=False, frequencies=None: scan.WifiScan(["iwd-result", fresh], None),
         )
         assert ifpeek.scan_access_points() == ["iwd-result", False]
 
     def test_passes_fresh_to_the_backend(self, monkeypatch):
         self._detect(monkeypatch, iwd=True)
         monkeypatch.setattr(
-            scan, "_scan_iwd", lambda conn, iface, fresh=False: scan.WifiScan([iface, fresh], None)
+            scan,
+            "_scan_iwd",
+            lambda conn, iface, fresh=False, frequencies=None: scan.WifiScan([iface, fresh], None),
         )
         assert ifpeek.scan_access_points("wlan0", fresh=True) == ["wlan0", True]
+
+    def test_passes_the_frequencies_chosen_to_the_daemons_that_can_be_told(self, monkeypatch):
+        asked = []
+
+        def backend(name):
+            def scanned(conn, iface, fresh=False, frequencies=None):
+                asked.append((name, frequencies))
+                return scan.WifiScan([], None)
+
+            return scanned
+
+        for daemon in ("iwd", "nm", "wpas"):
+            self._detect(monkeypatch, **{daemon: True})
+            monkeypatch.setattr(scan, "_scan_iwd", backend("iwd"))
+            monkeypatch.setattr(scan, "_scan_networkmanager", backend("nm"))
+            monkeypatch.setattr(scan, "_scan_wpa_supplicant", backend("wpas"))
+            ifpeek.wifi_scan("wlan0", fresh=True, frequencies=[5180, 2412, 2412])
+        # NetworkManager cannot be told: it is not asked.
+        chosen = frozenset({2412, 5180})
+        assert asked == [("iwd", chosen), ("nm", None), ("wpas", chosen)]
+
+    @pytest.mark.parametrize(
+        ("fresh", "frequencies", "complaint"),
+        [
+            (False, [2412], "need fresh=True"),
+            (True, [], "no frequency to sweep"),
+            (True, [2412, True], "not a frequency"),
+            (True, [0], "not a frequency"),
+            (True, [65536], "not a frequency"),  # iwd's are 16-bit
+            (True, [2412.0], "not a frequency"),
+            (True, "2412", "not a frequency"),
+        ],
+    )
+    def test_frequencies_are_checked_before_any_daemon_is_asked(self, monkeypatch, fresh, frequencies, complaint):
+        monkeypatch.setattr(scan, "open_dbus_connection", lambda bus=None: pytest.fail("asked"))
+        with pytest.raises(ValueError, match=complaint):
+            ifpeek.wifi_scan("wlan0", fresh=fresh, frequencies=frequencies)
 
     def test_uses_networkmanager_when_iwd_absent(self, monkeypatch):
         self._detect(monkeypatch, iwd=False, nm=True)
@@ -180,7 +222,9 @@ class TestDispatch:
     def test_uses_wpa_supplicant_when_others_absent(self, monkeypatch):
         self._detect(monkeypatch, wpas=True)
         monkeypatch.setattr(
-            scan, "_scan_wpa_supplicant", lambda conn, iface, fresh=False: scan.WifiScan(["wpas-result"], None)
+            scan,
+            "_scan_wpa_supplicant",
+            lambda conn, iface, fresh=False, frequencies=None: scan.WifiScan(["wpas-result"], None),
         )
         assert ifpeek.scan_access_points() == ["wpas-result"]
 
@@ -189,7 +233,9 @@ class TestDispatch:
         # with the frequencies swept beside the access points.
         found = scan.WifiScan(["wpas-result"], frozenset({2412, 5180}))
         self._detect(monkeypatch, wpas=True)
-        monkeypatch.setattr(scan, "_scan_wpa_supplicant", lambda conn, iface, fresh=False: found)
+        monkeypatch.setattr(
+            scan, "_scan_wpa_supplicant", lambda conn, iface, fresh=False, frequencies=None: found
+        )
         assert ifpeek.wifi_scan("wlan0", fresh=True) == found
         assert ifpeek.wifi_scan("wlan0", fresh=True).swept == {2412, 5180}
 
@@ -199,6 +245,71 @@ class TestDispatch:
             ifpeek.scan_access_points()
         with pytest.raises(RuntimeError, match="Wi-Fi daemon on D-Bus"):
             ifpeek.wifi_scan()
+        with pytest.raises(RuntimeError, match="Wi-Fi daemon on D-Bus"):
+            ifpeek.wifi_daemon()
+
+
+# --- which daemon answers, and whether it takes frequencies -----------------
+
+class TestWifiDaemon:
+    def _detect(self, monkeypatch, daemon):
+        monkeypatch.setattr(scan, "open_dbus_connection", lambda bus=None: _Conn())
+        monkeypatch.setattr(scan, "_name_has_owner", lambda conn, name: name == daemon)
+
+    def test_iwd_takes_them_where_the_station_has_the_debug_interface(self, monkeypatch):
+        self._detect(monkeypatch, scan._IWD)
+        station = _IWD_OBJECTS["/iwd/0/4"]
+        debug = {"/iwd/0/4": {**station, "net.connman.iwd.StationDebug": {}}}
+        monkeypatch.setattr(scan, "_get_managed_objects", lambda conn: debug)
+        assert ifpeek.wifi_daemon("wlan0") == ifpeek.WifiDaemon("iwd", "wlan0", True)
+        assert ifpeek.wifi_daemon() == ifpeek.WifiDaemon("iwd", "wlan0", True)
+
+    def test_iwd_otherwise_sweeps_every_channel(self, monkeypatch):
+        self._detect(monkeypatch, scan._IWD)
+        monkeypatch.setattr(scan, "_get_managed_objects", lambda conn: _IWD_OBJECTS)
+        assert ifpeek.wifi_daemon("wlan0") == ifpeek.WifiDaemon("iwd", "wlan0", False)
+        # And an interface it does not run as a station is none of its own.
+        assert ifpeek.wifi_daemon("wlan1") == ifpeek.WifiDaemon("iwd", None, False)
+
+    def test_networkmanager_never_takes_them(self, monkeypatch):
+        self._detect(monkeypatch, scan._NM)
+        TestNetworkManagerBackend()._patch(
+            monkeypatch,
+            devices=["/dev/eth0", "/dev/wlan0"],
+            dev_props={
+                "/dev/eth0": {"DeviceType": ("u", 1), "Interface": ("s", "eth0")},
+                "/dev/wlan0": {"DeviceType": ("u", 2), "Interface": ("s", "wlan0")},
+            },
+            wireless_props={},
+            ap_lists={},
+            ap_props={},
+        )
+        assert ifpeek.wifi_daemon() == ifpeek.WifiDaemon("NetworkManager", "wlan0", False)
+        assert ifpeek.wifi_daemon("wlan0") == ifpeek.WifiDaemon("NetworkManager", "wlan0", False)
+        assert ifpeek.wifi_daemon("eth0") == ifpeek.WifiDaemon("NetworkManager", None, False)
+
+    def test_wpa_supplicant_takes_them_on_an_interface_it_runs(self, monkeypatch):
+        self._detect(monkeypatch, scan._WPAS)
+        TestWpaSupplicantBackend()._patch(
+            monkeypatch,
+            root={"Interfaces": ("ao", ["/iface/0", "/iface/1"])},
+            iface_props={
+                "/iface/0": {"Ifname": ("s", "wlan0")},
+                "/iface/1": {"Ifname": ("s", "wlan1")},
+            },
+            bss_props={},
+        )
+        assert ifpeek.wifi_daemon() == ifpeek.WifiDaemon("wpa_supplicant", "wlan0", True)
+        assert ifpeek.wifi_daemon("wlan1") == ifpeek.WifiDaemon("wpa_supplicant", "wlan1", True)
+        assert ifpeek.wifi_daemon("wlan2") == ifpeek.WifiDaemon("wpa_supplicant", None, False)
+
+    def test_the_daemon_asked_is_the_one_wifi_scan_asks(self, monkeypatch):
+        # NetworkManager and wpa_supplicant both on the bus: NetworkManager
+        # answers, as it does for a scan, and it cannot be told.
+        monkeypatch.setattr(scan, "open_dbus_connection", lambda bus=None: _Conn())
+        monkeypatch.setattr(scan, "_name_has_owner", lambda conn, name: name != scan._IWD)
+        monkeypatch.setattr(scan, "_nm_wifi_interface", lambda conn, interface: "wlan0")
+        assert ifpeek.wifi_daemon("wlan0").name == "NetworkManager"
 
 
 # --- iwd backend ------------------------------------------------------------
@@ -439,17 +550,48 @@ class TestIwdBackend:
         reads = []
         monkeypatch.setattr(
             scan, "_iwd_request_scan",
-            lambda conn, path, device: calls.append((path, device)) or ({}, frozenset({2412, 5180})),
+            lambda conn, path, device, frequencies: (
+                calls.append((path, device, frequencies)) or ({}, frozenset({2412, 5180}))
+            ),
         )
         monkeypatch.setattr(scan, "_get_managed_objects", lambda conn: reads.append(1) or _IWD_OBJECTS)
         found = scan._scan_iwd(None, None, fresh=True)
         assert len(found.access_points) == 2 and found.swept == {2412, 5180}
-        assert calls == [("/iwd/0/4", "wlan0")] and len(reads) == 2
+        assert calls == [("/iwd/0/4", "wlan0", None)] and len(reads) == 2
+
+    def test_fresh_sweeps_chosen_frequencies_only_through_the_debug_interface(self, monkeypatch):
+        # Which a station has when iwd runs in developer mode, and not otherwise:
+        # without it every channel is swept, and what was swept says so.
+        debug = {**_IWD_OBJECTS, "/iwd/0/4": {**_IWD_OBJECTS["/iwd/0/4"], "net.connman.iwd.StationDebug": {}}}
+        calls = []
+        monkeypatch.setattr(
+            scan, "_iwd_request_scan",
+            lambda conn, path, device, frequencies: calls.append(frequencies) or ({}, frozenset()),
+        )
+        chosen = frozenset({2412, 5180})
+        for objects in (debug, _IWD_OBJECTS):
+            self._patch(monkeypatch, objects=objects)
+            scan._scan_iwd(None, "wlan0", fresh=True, frequencies=chosen)
+        assert calls == [chosen, None]
+
+    def test_request_scan_of_chosen_frequencies_asks_the_debug_interface(self, monkeypatch, no_sleep):
+        conn = _SeqConn([_Reply(()), _Reply((("b", True),)), _Reply((("b", False),))])
+        scan._iwd_request_scan(conn, "/iwd/0/4", None, frozenset({5180, 2412}))
+        request = conn.sent[0]
+        fields = request.header.fields
+        assert (fields[HeaderFields.interface], fields[HeaderFields.member]) == (
+            "net.connman.iwd.StationDebug", "Scan",
+        )
+        assert fields[HeaderFields.signature] == "aq" and request.body == ([2412, 5180],)
+        assert request.serialise(serial=1)  # as jeepney will send it
+        # And the flag waited on is the station's, which the debug scan raises too.
+        assert conn.sent[1].header.fields[HeaderFields.member] == "Get"
+        assert conn.sent[1].body == ("net.connman.iwd.Station", "Scanning")
 
     def test_fresh_without_station_does_not_scan(self, monkeypatch):
         self._patch(monkeypatch, objects={})
         monkeypatch.setattr(
-            scan, "_iwd_request_scan", lambda conn, path, device: pytest.fail("scan requested")
+            scan, "_iwd_request_scan", lambda conn, path, device, frequencies: pytest.fail("scan requested")
         )
         assert scan._scan_iwd(None, None, fresh=True) == scan.WifiScan([], None)
 
@@ -472,7 +614,9 @@ class TestIwdBackend:
             "aa:bb:cc:dd:ee:02": scan.KernelBss(5180, -31, "Rupia-5GHz", heard=99.75, on_channel=True),
         }
         monkeypatch.setattr(
-            scan, "_iwd_request_scan", lambda conn, path, device: (dict(during), frozenset({2462, 5180}))
+            scan,
+            "_iwd_request_scan",
+            lambda conn, path, device, frequencies: (dict(during), frozenset({2462, 5180})),
         )
         monkeypatch.setattr(scan, "_kernel_scan_results", lambda iface: at_the_end)
         monkeypatch.setattr(scan, "monotonic", lambda: 100.0)
@@ -828,11 +972,14 @@ class TestWpaSupplicantBackend:
         calls = []
         monkeypatch.setattr(
             scan, "_wpas_request_scan",
-            lambda conn, path, device: calls.append((path, device)) or frozenset({2412}),
+            lambda conn, path, device, frequencies: (
+                calls.append((path, device, frequencies)) or frozenset({2412})
+            ),
         )
         assert scan._scan_wpa_supplicant(None, None, fresh=True) == scan.WifiScan([], frozenset({2412}))
-        assert calls == [("/iface/0", "wlan0")]
-        assert reads.count(f"{scan._WPAS}.Interface") == 2
+        assert scan._scan_wpa_supplicant(None, None, True, frozenset({2412})).swept == {2412}
+        assert calls == [("/iface/0", "wlan0", None), ("/iface/0", "wlan0", frozenset({2412}))]
+        assert reads.count(f"{scan._WPAS}.Interface") == 4
 
     def test_none_reads_the_first_interface_and_only_that_one(self, monkeypatch):
         def bss(ssid, dbm):
@@ -856,6 +1003,19 @@ class TestWpaSupplicantBackend:
         # No card to listen on, so nothing to say what was swept.
         assert scan._wpas_request_scan(conn, "/iface/0") is None
         assert len(conn.sent) == 3
+        # Every channel, when none were chosen: the options say only what kind of scan.
+        assert conn.sent[0].body == ({"Type": ("s", "active")},)
+
+    def test_request_scan_of_chosen_frequencies_names_their_channels(self, no_sleep):
+        conn = _SeqConn([_Reply(()), _Reply((("b", False),))])
+        scan._wpas_request_scan(conn, "/iface/0", None, frozenset({5180, 2412}))
+        request = conn.sent[0]
+        assert request.header.fields[HeaderFields.member] == "Scan"
+        assert request.body == ({
+            "Type": ("s", "active"),
+            "Channels": ("a(uu)", [(2412, 20), (5180, 20)]),  # centre and width, in MHz
+        },)
+        assert request.serialise(serial=1)  # as jeepney will send it
 
     def test_request_scan_says_what_the_kernel_swept_meanwhile(self, monkeypatch):
         # A scan of some channels only, which wpa_supplicant can be asked for:

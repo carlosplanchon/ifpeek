@@ -36,6 +36,8 @@ from ifpeek.scan import scan_access_points
 from ifpeek.scan import AccessPoint
 from ifpeek.scan import wifi_scan
 from ifpeek.scan import WifiScan
+from ifpeek.scan import wifi_daemon
+from ifpeek.scan import WifiDaemon
 
 # Said out loud, since the package ships its annotations (py.typed): a name
 # imported here and not listed is, to a type checker, a private one.
@@ -73,4 +75,6 @@ __all__ = [
     "AccessPoint",
     "wifi_scan",
     "WifiScan",
+    "wifi_daemon",
+    "WifiDaemon",
 ]

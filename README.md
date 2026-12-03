@@ -40,7 +40,7 @@ no external tools, no root. DNS is read from `resolv.conf`, and the optional Wi-
 - The default interface, default gateway (IPv4 / IPv6), and the configured DNS servers. The default route is the one in the main routing table with the lowest metric, and the interface and the gateway are always read from that same route.
 
 **Nearby Wi-Fi scan** *(optional, requires `ifpeek[scan]` + a running Wi-Fi daemon)*
-- List nearby access points (SSID, BSSID, frequency, signal, security, and how long ago each was heard) via **iwd, NetworkManager, or wpa_supplicant** over D-Bus, without root. `fresh=True` asks the daemon to scan first; per-BSS details the daemon does not report are completed from the kernel's scan cache (nl80211, no root either), which is read while the scan goes on, so that what it heard early is not lost by the end. `wifi_scan()` also says which frequencies the scan swept, so that an access point missing from the list can be told apart from one on a channel nobody listened to.
+- List nearby access points (SSID, BSSID, frequency, signal, security, and how long ago each was heard) via **iwd, NetworkManager, or wpa_supplicant** over D-Bus, without root. `fresh=True` asks the daemon to scan first; per-BSS details the daemon does not report are completed from the kernel's scan cache (nl80211, no root either), which is read while the scan goes on, so that what it heard early is not lost by the end. `wifi_scan()` also says which frequencies the scan swept, so that an access point missing from the list can be told apart from one on a channel nobody listened to, and can be asked to sweep some channels only, where the daemon can be told which (wpa_supplicant, and iwd in developer mode, as `wifi_daemon()` says).
 
 **Events**
 - `watch()`: a live stream of link / address / route changes (netlink, no root), to react instead of poll.
@@ -109,6 +109,9 @@ ifpeek.scan_access_points("wlan0", fresh=True)  # ask the daemon to scan first (
 scan = ifpeek.wifi_scan("wlan0", fresh=True)    # the same, and the frequencies the scan swept
 scan.access_points                               # [AccessPoint(...), ...]
 sorted(scan.swept)                               # [2412, 2417, ..., 5805, 5825]
+
+ifpeek.wifi_scan("wlan0", fresh=True, frequencies=[2412, 2437, 2462])  # those channels only
+ifpeek.wifi_daemon("wlan0")  # WifiDaemon(name='iwd', interface='wlan0', takes_frequencies=False)
 ```
 
 Whichever daemon answers, the result reads the same. Without an interface, the first Wi-Fi
@@ -156,11 +159,25 @@ it was asked to sweep and not how far it got, so `swept` can fall short and neve
 call did not see, and where the kernel cannot be listened to. An empty set is a scan that swept
 nothing, which is what a refused one is: the daemon answers with its view from before.
 
+`frequencies`, with `fresh=True`, asks for a scan of those frequencies only, in MHz, which is shorter
+by every channel it leaves out, at about a tenth of a second each. It is the daemon that has to be
+told, and two can be: wpa_supplicant, and iwd started in developer mode (`iwd -E`), through the
+`StationDebug` interface the mode adds. Developer mode also stops iwd joining networks by itself,
+each time it starts and each time the card comes back on, until that interface's `AutoConnect` is
+set back to true. NetworkManager cannot be told, nor iwd otherwise: there every channel is swept,
+and `swept` says so. `wifi_daemon()` says beforehand which daemon answers for an interface and
+whether it can be told, and scans nothing. The access points are still the daemon's whole view,
+and on a channel the scan left out they are what an earlier scan heard: under iwd, which has the
+kernel let go of whatever a scan did not hear, with `seen_ms_ago` at `None`; under wpa_supplicant
+with an age longer than the call took, or `None` once the kernel has let them go too. Either way,
+what this scan heard is the access points whose `seen_ms_ago` is no longer than the call took.
+
 > **Backend status:** the **iwd** backend, `fresh=True` on iwd, the kernel-cache completion, the ages
 > and the frequencies swept are verified against a live daemon. The **NetworkManager** and
 > **wpa_supplicant** backends, including their `fresh=True` and what it swept, are implemented against
-> their documented D-Bus APIs and unit-tested, but not yet exercised against a live daemon. Bug
-> reports welcome.
+> their documented D-Bus APIs and unit-tested, but not yet exercised against a live daemon. So is
+> `frequencies`, written from wpa_supplicant's D-Bus documentation and from iwd 3.12's source for its
+> developer mode. Bug reports welcome.
 
 ### Watch for changes (event stream)
 

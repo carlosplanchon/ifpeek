@@ -37,8 +37,15 @@ on one of them that is not in the list was listened for and not heard, which
 cannot be said of one on a frequency that was not swept: a scan of some channels
 only, or a card with no 5 GHz, does not hear what is on the others, and missing
 from its list is then no sign of being gone.
+
+And a scan can be asked for some channels only (`wifi_scan` with
+``frequencies``), which is shorter by every channel it leaves out.
+wpa_supplicant can be told which, and so can iwd in developer mode; where the
+daemon cannot, every channel is swept, and ``swept`` says so. `wifi_daemon`
+says which daemon answers for an interface, and whether it can be told.
 """
 
+from collections.abc import Iterable
 from select import select
 from socket import AF_NETLINK, SOCK_RAW, if_nametoindex, socket
 from struct import unpack_from
@@ -79,6 +86,9 @@ _NM_SEC_SUITE_B = 0x2000  # NM_802_11_AP_SEC_KEY_MGMT_EAP_SUITE_B_192 (WPA3-Ente
 
 _WPAS = "fi.w1.wpa_supplicant1"
 _WPAS_PATH = "/fi/w1/wpa_supplicant1"
+
+_CHANNEL_WIDTH = 20    # MHz, what a channel asked of wpa_supplicant is said to span
+_MAX_FREQUENCY = 0xFFFF  # MHz: iwd takes the frequencies to sweep as 16-bit numbers
 
 _SCAN_TIMEOUT = 15.0   # seconds to wait for a daemon-triggered scan to finish
 _POLL_INTERVAL = 0.2   # seconds between polls of the daemon's scanning flag
@@ -152,6 +162,23 @@ class WifiScan(NamedTuple):
     swept: frozenset[int] | None
 
 
+class WifiDaemon(NamedTuple):
+    """The Wi-Fi daemon `wifi_scan` asks, and whether it takes ``frequencies``.
+
+    ``name`` is "iwd", "NetworkManager" or "wpa_supplicant": the first of them
+    on D-Bus, in that order, which is the one `wifi_scan` asks. ``interface``
+    is the interface it would scan, the one asked for or the first the daemon
+    lists, and None when the daemon has none by that name: iwd has none for an
+    interface it does not run as a station. ``takes_frequencies`` says whether
+    a scan of some frequencies sweeps those only: under wpa_supplicant it does,
+    and under iwd where the station has the debug interface that developer
+    mode (``iwd -E``) adds. Under NetworkManager it never does.
+    """
+    name: str
+    interface: str | None
+    takes_frequencies: bool
+
+
 class KernelBss(NamedTuple):
     """One entry of the kernel's scan cache (nl80211 GET_SCAN).
 
@@ -190,7 +217,11 @@ def scan_access_points(interface: str | None = None, fresh: bool = False) -> lis
     return wifi_scan(interface, fresh).access_points
 
 
-def wifi_scan(interface: str | None = None, fresh: bool = False) -> WifiScan:
+def wifi_scan(
+    interface: str | None = None,
+    fresh: bool = False,
+    frequencies: Iterable[int] | None = None,
+) -> WifiScan:
     """
     The access points `scan_access_points` returns, and the frequencies their
     scan swept (see `WifiScan`).
@@ -199,8 +230,50 @@ def wifi_scan(interface: str | None = None, fresh: bool = False) -> WifiScan:
     as each sweep finishes it says which frequencies the sweep covered. Without
     it no scan is asked for, and ``swept`` is None.
 
+    ``frequencies`` asks for a scan of those only, in MHz, which is shorter by
+    every channel it leaves out, at about a tenth of a second each. That is for
+    the daemon to do, and two can be told: wpa_supplicant, and iwd started in
+    developer mode (``iwd -E``), on the debug interface the mode adds.
+    NetworkManager cannot, and neither can iwd otherwise: there every channel
+    is swept, and ``swept`` says so. Either way the access points are the
+    daemon's whole view, and on a channel the scan did not sweep that is what
+    an earlier one heard: ``seen_ms_ago`` is None for those under iwd, which
+    has the kernel let go of whatever a scan did not hear, and longer than the
+    call took under wpa_supplicant, or None once the kernel has let them go too.
+
     :param interface: as for `scan_access_points`.
     :param fresh: as for `scan_access_points`.
+    :param frequencies: with ``fresh=True``, the frequencies to sweep.
+    :raises ValueError: for ``frequencies`` without ``fresh=True``, empty, or
+        holding anything that is not a frequency in MHz.
+
+    """
+    chosen = _chosen(frequencies, fresh)
+    if not _HAVE_JEEPNEY:  # pragma: no cover - only without the scan extra
+        raise RuntimeError("Scanning needs the 'scan' extra: uv add 'ifpeek[scan]'")
+
+    conn = open_dbus_connection(bus="SYSTEM")
+    try:
+        daemon = _daemon(conn)
+        if daemon == _IWD:
+            return _scan_iwd(conn, interface, fresh, chosen)
+        if daemon == _NM:
+            # RequestScan takes the networks to look for by name, and nothing
+            # about channels: the frequencies chosen cannot be passed on.
+            return _scan_networkmanager(conn, interface, fresh)
+        return _scan_wpa_supplicant(conn, interface, fresh, chosen)
+    finally:
+        conn.close()
+
+
+def wifi_daemon(interface: str | None = None) -> WifiDaemon:
+    """
+    Which Wi-Fi daemon `wifi_scan` asks for `interface`, and whether it can be
+    told which frequencies to sweep (see `WifiDaemon`). The daemon is asked
+    over D-Bus, and nothing is scanned.
+
+    :param interface: as for `scan_access_points`.
+    :raises RuntimeError: as `wifi_scan` does, when no Wi-Fi daemon is on D-Bus.
 
     """
     if not _HAVE_JEEPNEY:  # pragma: no cover - only without the scan extra
@@ -208,19 +281,53 @@ def wifi_scan(interface: str | None = None, fresh: bool = False) -> WifiScan:
 
     conn = open_dbus_connection(bus="SYSTEM")
     try:
-        if _name_has_owner(conn, _IWD):
-            return _scan_iwd(conn, interface, fresh)
-        if _name_has_owner(conn, _NM):
-            return _scan_networkmanager(conn, interface, fresh)
-        if _name_has_owner(conn, _WPAS):
-            return _scan_wpa_supplicant(conn, interface, fresh)
-        raise RuntimeError(
-            "Scanning needs a Wi-Fi daemon on D-Bus, but none of iwd "
-            "(net.connman.iwd), NetworkManager (org.freedesktop.NetworkManager), or "
-            "wpa_supplicant (fi.w1.wpa_supplicant1) is running."
-        )
+        daemon = _daemon(conn)
+        if daemon == _IWD:
+            objects = _get_managed_objects(conn)
+            station_path = _select_iwd_station(objects, interface)
+            if station_path is None:
+                return WifiDaemon("iwd", None, False)
+            station = objects[station_path]
+            name = _prop(station.get(f"{_IWD}.Device", {}), "Name")
+            return WifiDaemon("iwd", name, f"{_IWD}.StationDebug" in station)
+        if daemon == _NM:
+            return WifiDaemon("NetworkManager", _nm_wifi_interface(conn, interface), False)
+        name = _wpas_interface(conn, interface)
+        return WifiDaemon("wpa_supplicant", name, name is not None)
     finally:
         conn.close()
+
+
+def _daemon(conn):
+    """ The bus name of the Wi-Fi daemon to ask: the first of iwd,
+    NetworkManager and wpa_supplicant on D-Bus, in that order. """
+    for name in (_IWD, _NM, _WPAS):
+        if _name_has_owner(conn, name):
+            return name
+    raise RuntimeError(
+        "Scanning needs a Wi-Fi daemon on D-Bus, but none of iwd "
+        "(net.connman.iwd), NetworkManager (org.freedesktop.NetworkManager), or "
+        "wpa_supplicant (fi.w1.wpa_supplicant1) is running."
+    )
+
+
+def _chosen(frequencies, fresh):
+    """ The frequencies a scan is to sweep, checked, or None for every one.
+
+    Checked before the daemon is asked anything, so that a mistake of the
+    caller's, a string of digits or a boolean, is a ValueError here and not
+    whatever each daemon makes of it. """
+    if frequencies is None:
+        return None
+    if not fresh:
+        raise ValueError("frequencies are what a scan sweeps, so they need fresh=True")
+    chosen = frozenset(frequencies)
+    if not chosen:
+        raise ValueError("no frequency to sweep")
+    for one in chosen:
+        if isinstance(one, bool) or not isinstance(one, int) or not 0 < one <= _MAX_FREQUENCY:
+            raise ValueError(f"not a frequency in MHz: {one!r}")
+    return chosen
 
 
 # --- D-Bus plumbing ---------------------------------------------------------
@@ -575,7 +682,7 @@ def _connected_bssid(interface):
 
 # --- iwd backend ------------------------------------------------------------
 
-def _scan_iwd(conn, interface, fresh=False):
+def _scan_iwd(conn, interface, fresh=False, frequencies=None):
     objects = _get_managed_objects(conn)
     station_path = _select_iwd_station(objects, interface)
     if station_path is None:
@@ -583,7 +690,12 @@ def _scan_iwd(conn, interface, fresh=False):
     device = _prop(objects.get(station_path, {}).get(f"{_IWD}.Device", {}), "Name")
     heard, swept = {}, None
     if fresh:
-        heard, swept = _iwd_request_scan(conn, station_path, device)
+        # Chosen channels only on the debug interface, which a station has in
+        # developer mode and not otherwise; without it, every channel.
+        debug = f"{_IWD}.StationDebug" in objects.get(station_path, {})
+        heard, swept = _iwd_request_scan(
+            conn, station_path, device, frequencies if debug else None
+        )
         objects = _get_managed_objects(conn)  # BSS objects are rebuilt after a scan
     if device:
         # And once at the end, scan or no scan: the cache as it stands, which
@@ -614,11 +726,15 @@ def _get_ordered_networks(conn, station_path):
     return _call(conn, new_method_call(station, "GetOrderedNetworks"))[0]
 
 
-def _iwd_request_scan(conn, station_path, device=None):
+def _iwd_request_scan(conn, station_path, device=None, frequencies=None):
     """ Ask iwd to scan, wait until its Scanning flag drops, and return what the
     kernel heard on `device` meanwhile, {bssid: KernelBss}, with the frequencies
     it said were swept, as `WifiScan.swept` has them (best effort: a refused
     request or a timeout just means the current view is used).
+
+    With `frequencies`, those only, through the scan of the debug interface:
+    it raises the same Scanning flag and drops it the same way, and iwd keeps
+    what earlier scans heard on the other channels.
 
     The cache is read each time the kernel says a sweep is over: it then holds
     that sweep whole, and goes on holding it until the next one is over. Where
@@ -628,9 +744,14 @@ def _iwd_request_scan(conn, station_path, device=None):
     was of, so there the later of two readings is the one kept. """
     heard = {}
     station = DBusAddress(station_path, bus_name=_IWD, interface=f"{_IWD}.Station")
+    if frequencies:
+        debug = DBusAddress(station_path, bus_name=_IWD, interface=f"{_IWD}.StationDebug")
+        request = new_method_call(debug, "Scan", "aq", (sorted(frequencies),))
+    else:
+        request = new_method_call(station, "Scan")
     with _Sweeps(device) as sweeps:
         try:
-            _call(conn, new_method_call(station, "Scan"))
+            _call(conn, request)
             deadline = monotonic() + _SCAN_TIMEOUT
             wait = _POLL_INTERVAL
             while _get_prop(conn, _IWD, station_path, f"{_IWD}.Station", "Scanning"):
@@ -732,6 +853,19 @@ def _nm_get_devices(conn):
     return _call(conn, new_method_call(nm, "GetDevices"))[0]
 
 
+def _nm_wifi_interface(conn, interface):
+    """ The Wi-Fi interface `_scan_networkmanager` would scan, the one asked
+    for or the first, or None if NetworkManager has no such device. """
+    for dev_path in _nm_get_devices(conn):
+        dev = _get_all_props(conn, _NM, dev_path, f"{_NM}.Device")
+        if _prop(dev, "DeviceType") != _NM_DEVICE_TYPE_WIFI:
+            continue
+        name = _prop(dev, "Interface")
+        if interface is None or name == interface:
+            return name
+    return None
+
+
 def _nm_get_access_points(conn, dev_path):
     wireless = DBusAddress(dev_path, bus_name=_NM, interface=f"{_NM}.Device.Wireless")
     return _call(conn, new_method_call(wireless, "GetAllAccessPoints"))[0]
@@ -806,7 +940,7 @@ def _nm_security(flags, wpa_flags, rsn_flags):
 
 # --- wpa_supplicant backend -------------------------------------------------
 
-def _scan_wpa_supplicant(conn, interface, fresh=False):
+def _scan_wpa_supplicant(conn, interface, fresh=False, frequencies=None):
     root = _get_all_props(conn, _WPAS, _WPAS_PATH, _WPAS)
     for iface_path in _prop(root, "Interfaces", []):
         iface = _get_all_props(conn, _WPAS, iface_path, f"{_WPAS}.Interface")
@@ -815,7 +949,7 @@ def _scan_wpa_supplicant(conn, interface, fresh=False):
             continue
         swept = None
         if fresh:
-            swept = _wpas_request_scan(conn, iface_path, name)
+            swept = _wpas_request_scan(conn, iface_path, name, frequencies)
             iface = _get_all_props(conn, _WPAS, iface_path, f"{_WPAS}.Interface")  # BSSs refreshed
         current = _prop(iface, "CurrentBSS")
         access_points = []
@@ -834,16 +968,33 @@ def _scan_wpa_supplicant(conn, interface, fresh=False):
     return WifiScan([], None)
 
 
-def _wpas_request_scan(conn, iface_path, device=None):
-    """ Ask wpa_supplicant for an active scan and wait for Scanning to drop
-    (best effort: a refused request just means the current view is used),
-    listening to the kernel meanwhile. Returns the frequencies it said were
-    swept on `device`, as `WifiScan.swept` has them. """
+def _wpas_interface(conn, interface):
+    """ The interface `_scan_wpa_supplicant` would scan, the one asked for or
+    the first, or None if wpa_supplicant has no such interface. """
+    root = _get_all_props(conn, _WPAS, _WPAS_PATH, _WPAS)
+    for iface_path in _prop(root, "Interfaces", []):
+        iface = _get_all_props(conn, _WPAS, iface_path, f"{_WPAS}.Interface")
+        name = _prop(iface, "Ifname")
+        if interface is None or name == interface:
+            return name
+    return None
+
+
+def _wpas_request_scan(conn, iface_path, device=None, frequencies=None):
+    """ Ask wpa_supplicant for an active scan, of `frequencies` only if given,
+    and wait for Scanning to drop (best effort: a refused request just means
+    the current view is used), listening to the kernel meanwhile. Returns the
+    frequencies it said were swept on `device`, as `WifiScan.swept` has them. """
     interface = f"{_WPAS}.Interface"
     iface = DBusAddress(iface_path, bus_name=_WPAS, interface=interface)
+    options = {"Type": ("s", "active")}
+    if frequencies:
+        # A channel is asked for by its centre and its width, both in MHz.
+        # wpa_supplicant 2.12 reads the centre and nothing else.
+        options["Channels"] = ("a(uu)", [(one, _CHANNEL_WIDTH) for one in sorted(frequencies)])
     with _Sweeps(device) as sweeps:
         try:
-            _call(conn, new_method_call(iface, "Scan", "a{sv}", ({"Type": ("s", "active")},)))
+            _call(conn, new_method_call(iface, "Scan", "a{sv}", (options,)))
             _wait_until(
                 lambda: not _get_prop(conn, _WPAS, iface_path, interface, "Scanning"),
                 pause=sweeps.wait,
