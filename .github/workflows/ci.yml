@@ -5,6 +5,10 @@ on:
     branches: [master]
   pull_request:
   workflow_dispatch:
+  # Every Monday, so that a new release of a dependency that breaks the package
+  # shows up here before a user runs into it.
+  schedule:
+    - cron: "53 4 * * 1"
 
 permissions:
   contents: read
@@ -46,6 +50,34 @@ jobs:
         env:
           IFPEEK_KERNEL_TESTS: sudo
         run: pytest
+
+  lowest-direct:
+    # The lowest release that pyproject.toml allows of each direct dependency, on
+    # the oldest supported Python. The other jobs install newer ones, so a lower
+    # bound that stopped working would go unnoticed. The kernel tests run here as
+    # well, since they are the ones that notice a change in pyroute2.
+    name: test (py3.11, lowest direct dependencies)
+    runs-on: ubuntu-latest
+    env:
+      UV_RESOLUTION: lowest-direct
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install uv and Python 3.11
+        uses: astral-sh/setup-uv@v10.0.1
+        with:
+          enable-cache: true
+          # Its own cache, as it installs other versions than the jobs above.
+          cache-suffix: lowest-direct
+          python-version: "3.11"
+
+      - name: Install project (with dev deps)
+        run: uv sync --group dev
+
+      - name: Run tests
+        env:
+          IFPEEK_KERNEL_TESTS: sudo
+        run: uv run pytest
 
   build:
     name: build package
