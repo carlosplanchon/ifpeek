@@ -1028,6 +1028,32 @@ class TestWpaSupplicantBackend:
         assert [a.signal_dbm for a in scan._scan_wpa_supplicant(None, None).access_points] == [-60]
         assert [a.signal_dbm for a in scan._scan_wpa_supplicant(None, "wlan1").access_points] == [-70]
 
+    @pytest.mark.parametrize("error, gone", [
+        ("UnknownMethod", True),  # what wpa_supplicant 2.12 answers
+        ("UnknownObject", True),
+        ("AccessDenied", False),
+    ])
+    def test_a_bss_gone_by_the_time_it_is_read(self, monkeypatch, error, gone):
+        reply = _Reply(("BSS property request failed",), MessageType.error)
+        reply.header.fields = {HeaderFields.error_name: f"org.freedesktop.DBus.Error.{error}"}
+        conn = _SeqConn([
+            _Reply(({"Interfaces": ("ao", ["/iface/0"])},)),
+            _Reply(({"Ifname": ("s", "wlan0"), "CurrentBSS": ("o", "/bss/here"),
+                     "BSSs": ("ao", ["/bss/gone", "/bss/here"])},)),
+            reply,
+            _Reply(({"SSID": ("ay", b"MyNet"), "Signal": ("n", -40), "Frequency": ("q", 2412),
+                     "BSSID": ("ay", b"\xaa\xbb\xcc\xdd\xee\xff")},)),
+        ])
+        monkeypatch.setattr(scan, "_kernel_scan_results", lambda interface: {})
+        if gone:
+            # The other is there all the same, and still the one connected to.
+            assert scan._scan_wpa_supplicant(conn, "wlan0").access_points == [
+                scan.AccessPoint("MyNet", "aa:bb:cc:dd:ee:ff", 2412, -40, 100, "open", True),
+            ]
+        else:
+            with pytest.raises(RuntimeError, match="BSS property request failed"):
+                scan._scan_wpa_supplicant(conn, "wlan0")
+
     def test_request_scan_waits_for_scanning_to_drop(self, no_sleep):
         conn = _SeqConn([_Reply(()), _Reply((("b", True),)), _Reply((("b", False),))])
         # No card to listen on, so nothing to say what was swept.

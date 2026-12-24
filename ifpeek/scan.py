@@ -96,6 +96,13 @@ _POLL_INTERVAL = 0.2   # seconds between polls of the daemon's scanning flag
 _SETTLE_INTERVAL = 0.02  # and how soon to look again once the kernel says a sweep is over
 _DBUS_TIMEOUT = 10.0   # seconds a daemon has to answer any one D-Bus call
 
+# How a daemon says that the object it is asked about is not there, one or the
+# other depending on the daemon: wpa_supplicant 2.12 says the first.
+_GONE = (
+    "org.freedesktop.DBus.Error.UnknownMethod",
+    "org.freedesktop.DBus.Error.UnknownObject",
+)
+
 # The kernel's announcement that a sweep is over, as much of it as is read here:
 # 16 bytes of netlink header, 4 of generic netlink header that start with the
 # command, and then the attributes, numbered as <linux/nl80211.h> numbers them.
@@ -375,6 +382,22 @@ def _get_all_props(conn, bus_name, path, interface):
         path, bus_name=bus_name, interface="org.freedesktop.DBus.Properties"
     )
     return _call(conn, new_method_call(props, "GetAll", "s", (interface,)))[0]
+
+
+def _props_of_each(conn, bus_name, paths, interface):
+    """ (path, properties) of each object of `paths` that is still there.
+
+    A daemon names its access points in one call and each is read in another,
+    and one can go between the two. That one is left out, and does not take the
+    rest of the scan with it. Any other error is raised. """
+    for path in paths:
+        try:
+            props = _get_all_props(conn, bus_name, path, interface)
+        except _DBusError as exc:
+            if exc.name not in _GONE:
+                raise
+            continue
+        yield path, props
 
 
 def _get_prop(conn, bus_name, path, interface, name):
@@ -844,17 +867,8 @@ def _scan_networkmanager(conn, interface, fresh=False):
         wireless = _get_all_props(conn, _NM, dev_path, f"{_NM}.Device.Wireless")
         active = _prop(wireless, "ActiveAccessPoint")
         found = []
-        for ap_path in _nm_get_access_points(conn, dev_path):
-            try:
-                props = _get_all_props(conn, _NM, ap_path, f"{_NM}.AccessPoint")
-            except _DBusError as exc:
-                # An AP can be unexported between enumeration and GetAll.
-                if exc.name not in (
-                    "org.freedesktop.DBus.Error.UnknownMethod",
-                    "org.freedesktop.DBus.Error.UnknownObject",
-                ):
-                    raise
-                continue
+        paths = _nm_get_access_points(conn, dev_path)
+        for ap_path, props in _props_of_each(conn, _NM, paths, f"{_NM}.AccessPoint"):
             found.append(_nm_access_point(props, ap_path == active))
         # One device, the one asked for or the first Wi-Fi one, as the iwd
         # backend does. Every device used to be read and their lists put
@@ -969,8 +983,8 @@ def _scan_wpa_supplicant(conn, interface, fresh=False, frequencies=None):
             iface = _get_all_props(conn, _WPAS, iface_path, f"{_WPAS}.Interface")  # BSSs refreshed
         current = _prop(iface, "CurrentBSS")
         access_points = []
-        for bss_path in _prop(iface, "BSSs", []):
-            bss = _get_all_props(conn, _WPAS, bss_path, f"{_WPAS}.BSS")
+        paths = _prop(iface, "BSSs", [])
+        for bss_path, bss in _props_of_each(conn, _WPAS, paths, f"{_WPAS}.BSS"):
             access_points.append(_wpas_access_point(bss, bss_path == current))
         # wpa_supplicant reports the frequency and the dBm itself. The kernel
         # is asked only for when it heard each of them.
