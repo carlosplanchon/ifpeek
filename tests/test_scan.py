@@ -25,6 +25,7 @@ from jeepney.low_level import HeaderFields
 class _Header:
     def __init__(self, message_type):
         self.message_type = message_type
+        self.fields = {}
 
 
 class _Reply:
@@ -701,6 +702,35 @@ class TestNetworkManagerBackend:
             scan.AccessPoint("MyNet", "aa:bb:cc:dd:ee:ff", 5200, None, 80, "psk", True),
             scan.AccessPoint("Far", "11:22:33:44:55:66", 2412, None, 20, "open", False),
         ], None)
+
+    @pytest.mark.parametrize("error, disappears", [
+        ("UnknownMethod", True),
+        ("UnknownObject", True),
+        ("AccessDenied", False),
+    ])
+    def test_ap_removed_between_listing_and_get_all(self, monkeypatch, error, disappears):
+        reply = _Reply(("AP property request failed",), MessageType.error)
+        reply.header.fields = {HeaderFields.error_name: f"org.freedesktop.DBus.Error.{error}"}
+        conn = _SeqConn([
+            _Reply((False,)),  # iwd has no owner
+            _Reply((True,)),   # NetworkManager owns its name
+            _Reply((["/device"],)),
+            _Reply(({"DeviceType": ("u", 2), "Interface": ("s", "wlan0")},)),
+            _Reply(({"ActiveAccessPoint": ("o", "/")},)),
+            _Reply((["/gone", "/hidden"],)),
+            reply,
+            _Reply(({"Ssid": ("ay", b""), "HwAddress": ("s", "AA:BB:CC:DD:EE:FF"),
+                     "Strength": ("y", 70), "Frequency": ("u", 2412)},)),
+        ])
+        monkeypatch.setattr(scan, "open_dbus_connection", lambda **kwargs: conn)
+        monkeypatch.setattr(scan, "_kernel_scan_results", lambda interface: {})
+        if disappears:
+            assert ifpeek.scan_access_points("wlan0") == [
+                scan.AccessPoint("", "aa:bb:cc:dd:ee:ff", 2412, None, 70, "open", False),
+            ]
+        else:
+            with pytest.raises(RuntimeError, match="AP property request failed"):
+                ifpeek.scan_access_points("wlan0")
 
     def test_interface_filter_excludes_non_matching(self, monkeypatch):
         self._patch(

@@ -67,6 +67,7 @@ from ifpeek.ifpeek import _NETLINK_BUFFER, _outside_event_loops, access_point_ma
 try:
     from jeepney import DBusAddress, MessageType, new_method_call
     from jeepney.io.blocking import open_dbus_connection
+    from jeepney.low_level import HeaderFields
     _HAVE_JEEPNEY = True
 except ImportError:  # pragma: no cover - only without the scan extra
     _HAVE_JEEPNEY = False
@@ -332,6 +333,12 @@ def _chosen(frequencies, fresh):
 
 # --- D-Bus plumbing ---------------------------------------------------------
 
+class _DBusError(RuntimeError):
+    def __init__(self, name, detail):
+        super().__init__(f"D-Bus call failed: {detail}")
+        self.name = name
+
+
 def _call(conn, msg):
     """ Send `msg` and return its reply body, raising on a D-Bus error reply
     (jeepney returns an error *message* rather than raising, so we check it).
@@ -348,7 +355,7 @@ def _call(conn, msg):
         ) from None
     if reply.header.message_type == MessageType.error:
         detail = reply.body[0] if reply.body else "unknown D-Bus error"
-        raise RuntimeError(f"D-Bus call failed: {detail}")
+        raise _DBusError(reply.header.fields.get(HeaderFields.error_name), detail)
     return reply.body
 
 
@@ -838,7 +845,16 @@ def _scan_networkmanager(conn, interface, fresh=False):
         active = _prop(wireless, "ActiveAccessPoint")
         found = []
         for ap_path in _nm_get_access_points(conn, dev_path):
-            props = _get_all_props(conn, _NM, ap_path, f"{_NM}.AccessPoint")
+            try:
+                props = _get_all_props(conn, _NM, ap_path, f"{_NM}.AccessPoint")
+            except _DBusError as exc:
+                # An AP can be unexported between enumeration and GetAll.
+                if exc.name not in (
+                    "org.freedesktop.DBus.Error.UnknownMethod",
+                    "org.freedesktop.DBus.Error.UnknownObject",
+                ):
+                    raise
+                continue
             found.append(_nm_access_point(props, ap_path == active))
         # One device, the one asked for or the first Wi-Fi one, as the iwd
         # backend does. Every device used to be read and their lists put
