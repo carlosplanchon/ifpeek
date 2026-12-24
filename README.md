@@ -213,3 +213,7 @@ reported rather than hidden: an event with `kind="overrun"` and `action="lost"`
 is yielded as soon as the kernel says so, the events it still held follow, and
 the stream carries on. What was lost is not known, so whatever state is being
 tracked should be read again.
+
+## Acknowledgements
+
+- [@guicod3r](https://github.com/guicod3r): fixed NetworkManager scans failing altogether when an access point disappeared partway through ([#3](https://github.com/carlosplanchon/ifpeek/pull/3)).
