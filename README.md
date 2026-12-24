@@ -175,9 +175,11 @@ what this scan heard is the access points whose `seen_ms_ago` is no longer than 
 > **Backend status:** the **iwd** backend, `fresh=True` on iwd, the kernel-cache completion, the ages
 > and the frequencies swept are verified against a live daemon. The **NetworkManager** and
 > **wpa_supplicant** backends, including their `fresh=True` and what it swept, are implemented against
-> their documented D-Bus APIs and unit-tested, but not yet exercised against a live daemon. So is
-> `frequencies`, written from wpa_supplicant's D-Bus documentation and from iwd 3.12's source for its
-> developer mode. Bug reports welcome.
+> their documented D-Bus APIs and unit-tested. NetworkManager has also completed a `fresh=True` scan on
+> Ubuntu 26.04 as a regular user, as reported in [#3](https://github.com/carlosplanchon/ifpeek/pull/3);
+> what it swept has not been checked. wpa_supplicant has not been exercised against a live daemon yet,
+> and neither has `frequencies`, written from wpa_supplicant's D-Bus documentation and from iwd 3.12's
+> source for its developer mode. Bug reports welcome.
 
 ### Watch for changes (event stream)
 
