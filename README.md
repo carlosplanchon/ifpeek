@@ -112,6 +112,8 @@ sorted(scan.swept)                               # [2412, 2417, ..., 5805, 5825]
 
 ifpeek.wifi_scan("wlan0", fresh=True, frequencies=[2412, 2437, 2462])  # those channels only
 ifpeek.wifi_daemon("wlan0")  # WifiDaemon(name='iwd', interface='wlan0', takes_frequencies=False)
+
+ifpeek.wifi_scan("wlan9")    # NoWifiInterface: iwd has no Wi-Fi interface named 'wlan9' to scan with
 ```
 
 Whichever daemon answers, the result reads the same. Without an interface, the first Wi-Fi
@@ -120,6 +122,14 @@ interface the daemon lists is the one read. `bssid` is in lower case, `security`
 by signal: by `signal_percent`, and by `signal_dbm` among those the percentage cannot tell
 apart, since it is full from -50 dBm up. A daemon that stops answering is given 10 s for each
 call and then `RuntimeError` is raised, rather than the caller being held for good.
+
+An interface the daemon does not have raises `NoWifiInterface`, and so does naming none where the
+daemon has no Wi-Fi interface at all. It is a `RuntimeError` too, with the `daemon` that was asked
+and the `interface` asked for on it. An empty list is a scan that heard nothing, and it used to be
+the answer here as well: a name typed wrong, or a card unplugged half way, read as a place with no
+Wi-Fi in it, one scan after another. The interface may well be there, since what a daemon lacks is
+one it runs, which for iwd is one it runs as a station. `wifi_daemon()` says so beforehand, by an
+`interface` of `None`, and raises nothing for it.
 
 One `AccessPoint` per BSS. `signal_percent` (0-100) is always present; `bssid`, `frequency` and
 `signal_dbm` are filled whenever the daemon or the kernel knows them:
@@ -179,7 +189,8 @@ what this scan heard is the access points whose `seen_ms_ago` is no longer than 
 > Ubuntu 26.04 as a regular user, as reported in [#3](https://github.com/carlosplanchon/ifpeek/pull/3);
 > what it swept has not been checked. wpa_supplicant has not been exercised against a live daemon yet,
 > and neither has `frequencies`, written from wpa_supplicant's D-Bus documentation and from iwd 3.12's
-> source for its developer mode. Bug reports welcome.
+> source for its developer mode. `NoWifiInterface` has been raised by a live iwd, and is unit-tested
+> for the other two. Bug reports welcome.
 
 ### Watch for changes (event stream)
 

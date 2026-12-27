@@ -8,6 +8,7 @@ hits a live daemon if one is reachable.
 
 import asyncio
 import errno
+import pickle
 import struct
 import threading
 
@@ -313,6 +314,89 @@ class TestWifiDaemon:
         assert ifpeek.wifi_daemon("wlan0").name == "NetworkManager"
 
 
+# --- an interface the daemon does not have ----------------------------------
+
+_DAEMONS = [(scan._IWD, "iwd"), (scan._NM, "NetworkManager"), (scan._WPAS, "wpa_supplicant")]
+
+
+class TestNoWifiInterface:
+    def _daemon(self, monkeypatch, daemon, wifi=True):
+        """ `daemon` on the bus, with wlan0 and nobody on the air, or with no
+        Wi-Fi interface at all. """
+        monkeypatch.setattr(scan, "open_dbus_connection", lambda bus=None: _Conn())
+        monkeypatch.setattr(scan, "_name_has_owner", lambda conn, name: name == daemon)
+        if daemon == scan._IWD:
+            station = {"/iwd/0/4": _IWD_OBJECTS["/iwd/0/4"]} if wifi else {}
+            TestIwdBackend()._patch(
+                monkeypatch, objects={"/": {"org.freedesktop.DBus.ObjectManager": {}}, **station}, ordered=[]
+            )
+        elif daemon == scan._NM:
+            cards = {"/dev/wlan0": {"DeviceType": ("u", 2), "Interface": ("s", "wlan0")}} if wifi else {}
+            TestNetworkManagerBackend()._patch(
+                monkeypatch,
+                devices=["/dev/eth0", *cards],
+                dev_props={"/dev/eth0": {"DeviceType": ("u", 1), "Interface": ("s", "eth0")}, **cards},
+                wireless_props={},
+                ap_lists={},
+                ap_props={},
+            )
+        else:
+            TestWpaSupplicantBackend()._patch(
+                monkeypatch,
+                root={"Interfaces": ("ao", ["/iface/0"] if wifi else [])},
+                iface_props={"/iface/0": {"Ifname": ("s", "wlan0")}},
+                bss_props={},
+            )
+
+    @pytest.mark.parametrize("daemon, name", _DAEMONS)
+    def test_it_is_raised_where_no_access_points_used_to_be_the_answer(self, monkeypatch, daemon, name):
+        # A daemon asked to scan with an interface it does not have was answered
+        # for with no access points, which is what a street with no Wi-Fi on it
+        # answers. A name typed wrong, or a card unplugged half way, read as a
+        # place where nothing was heard, one scan after another.
+        self._daemon(monkeypatch, daemon)
+        for call in (ifpeek.wifi_scan, ifpeek.scan_access_points):
+            with pytest.raises(ifpeek.NoWifiInterface) as raised:
+                call("wlan9")
+            assert (raised.value.daemon, raised.value.interface) == (name, "wlan9")
+            assert str(raised.value) == f"{name} has no Wi-Fi interface named 'wlan9' to scan with"
+        # Asked for a scan as well: there is nothing to ask one of.
+        with pytest.raises(ifpeek.NoWifiInterface):
+            ifpeek.wifi_scan("wlan9", fresh=True, frequencies=[2412])
+        # An interface it has, with nobody on the air, is a scan that heard nothing.
+        assert ifpeek.wifi_scan("wlan0") == ifpeek.WifiScan([], None)
+        assert ifpeek.scan_access_points() == []
+        # And asking first raises nothing, which is what wifi_daemon() is for.
+        assert ifpeek.wifi_daemon("wlan9") == ifpeek.WifiDaemon(name, None, False)
+
+    @pytest.mark.parametrize("daemon, name", _DAEMONS)
+    def test_it_is_raised_where_the_daemon_has_no_wifi_interface_to_be_the_first(
+        self, monkeypatch, daemon, name
+    ):
+        # "None uses the first one the daemon lists", and with none to list
+        # nothing was scanned either.
+        self._daemon(monkeypatch, daemon, wifi=False)
+        for call in (ifpeek.wifi_scan, ifpeek.scan_access_points):
+            with pytest.raises(ifpeek.NoWifiInterface) as raised:
+                call()
+            assert (raised.value.daemon, raised.value.interface) == (name, None)
+            assert str(raised.value) == f"{name} has no Wi-Fi interface to scan with"
+        assert ifpeek.wifi_daemon() == ifpeek.WifiDaemon(name, None, False)
+
+    def test_it_is_a_runtime_error_as_the_rest_of_what_keeps_a_scan_from_being_made(self):
+        # Whoever catches RuntimeError around a scan, as the README says to for
+        # a daemon that does not answer, catches this too.
+        error = ifpeek.NoWifiInterface("iwd", "wlan9")
+        assert isinstance(error, RuntimeError)
+        assert ifpeek.NoWifiInterface("iwd").interface is None
+        assert "NoWifiInterface" in ifpeek.__all__ and ifpeek.NoWifiInterface is scan.NoWifiInterface
+        # And it comes out of a pickle as it went in, which is how one raised in
+        # another process gets here.
+        back = pickle.loads(pickle.dumps(error))
+        assert (type(back), back.daemon, back.interface) == (ifpeek.NoWifiInterface, "iwd", "wlan9")
+        assert str(back) == str(error) == "iwd has no Wi-Fi interface named 'wlan9' to scan with"
+
+
 # --- iwd backend ------------------------------------------------------------
 
 _IWD_OBJECTS = {
@@ -364,11 +448,14 @@ class TestIwdBackend:
     def test_interface_filter(self, monkeypatch):
         self._patch(monkeypatch)
         assert len(scan._scan_iwd(None, "wlan0").access_points) == 2
-        assert scan._scan_iwd(None, "wlan9") == scan.WifiScan([], None)
+        # One it does not run as a station is no scan, and not one that heard nothing.
+        with pytest.raises(ifpeek.NoWifiInterface, match="iwd has no Wi-Fi interface named 'wlan9'"):
+            scan._scan_iwd(None, "wlan9")
 
     def test_no_station(self, monkeypatch):
         self._patch(monkeypatch, objects={"/": {"org.freedesktop.DBus.ObjectManager": {}}})
-        assert scan._scan_iwd(None, None) == scan.WifiScan([], None)
+        with pytest.raises(ifpeek.NoWifiInterface, match="iwd has no Wi-Fi interface to scan with"):
+            scan._scan_iwd(None, None)
 
     def test_station_without_device_name(self, monkeypatch):
         self._patch(monkeypatch, objects={"/iwd/0/9": {"net.connman.iwd.Station": {}}}, ordered=[])
@@ -594,7 +681,8 @@ class TestIwdBackend:
         monkeypatch.setattr(
             scan, "_iwd_request_scan", lambda conn, path, device, frequencies: pytest.fail("scan requested")
         )
-        assert scan._scan_iwd(None, None, fresh=True) == scan.WifiScan([], None)
+        with pytest.raises(ifpeek.NoWifiInterface):
+            scan._scan_iwd(None, None, fresh=True)
 
     def test_fresh_keeps_what_every_sweep_heard_and_says_when(self, monkeypatch):
         # iwd scans in sweeps, and each one, finishing, clears from the kernel's
@@ -742,7 +830,12 @@ class TestNetworkManagerBackend:
             ap_props={"/ap/a": {"Ssid": ("ay", b"A"), "Strength": ("y", 50),
                                 "WpaFlags": ("u", 0), "RsnFlags": ("u", 0)}},
         )
-        assert scan._scan_networkmanager(None, "wlan9") == scan.WifiScan([], None)
+        # A device it does not have is no scan, and not one that heard nothing.
+        with pytest.raises(
+            ifpeek.NoWifiInterface, match="NetworkManager has no Wi-Fi interface named 'wlan9'"
+        ):
+            scan._scan_networkmanager(None, "wlan9")
+        assert len(scan._scan_networkmanager(None, "wlan0").access_points) == 1
 
     def test_kernel_cache_completes_dbm(self, monkeypatch):
         self._patch(
@@ -982,8 +1075,11 @@ class TestWpaSupplicantBackend:
                                      "RSN": ("a{sv}", {"KeyMgmt": ("as", ["wpa-eap"])}),
                                      "WPA": ("a{sv}", {}), "Privacy": ("b", True)}},
         )
-        # No matching interface.
-        assert scan._scan_wpa_supplicant(None, "wlan9") == scan.WifiScan([], None)
+        # No matching interface: no scan, and not one that heard nothing.
+        with pytest.raises(
+            ifpeek.NoWifiInterface, match="wpa_supplicant has no Wi-Fi interface named 'wlan9'"
+        ):
+            scan._scan_wpa_supplicant(None, "wlan9")
         assert scan._scan_wpa_supplicant(None, "wlan0").access_points == [
             scan.AccessPoint("Corp", None, None, -55, 90, "8021x", False),
         ]
@@ -1571,3 +1667,15 @@ class TestScanRealSmoke:
         except Exception:
             pytest.skip("no reachable Wi-Fi daemon")
         assert isinstance(found.access_points, list) and found.swept is None
+
+    def test_an_interface_no_machine_has_is_no_scan_that_heard_nothing(self):
+        try:
+            daemon = ifpeek.wifi_daemon()
+        except Exception:
+            pytest.skip("no reachable Wi-Fi daemon")
+        # A name is fifteen bytes at most to the kernel, so no interface is called this.
+        nowhere = "no-such-interface"
+        with pytest.raises(ifpeek.NoWifiInterface) as raised:
+            ifpeek.wifi_scan(nowhere)
+        assert (raised.value.daemon, raised.value.interface) == (daemon.name, nowhere)
+        assert ifpeek.wifi_daemon(nowhere) == ifpeek.WifiDaemon(daemon.name, None, False)

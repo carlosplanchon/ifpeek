@@ -43,6 +43,10 @@ And a scan can be asked for some channels only (`wifi_scan` with
 wpa_supplicant can be told which, and so can iwd in developer mode; where the
 daemon cannot, every channel is swept, and ``swept`` says so. `wifi_daemon`
 says which daemon answers for an interface, and whether it can be told.
+
+A daemon asked to scan with an interface it does not have scans nothing, and
+that is not answered with an empty list, which is what a scan that heard
+nothing returns: `NoWifiInterface` is raised.
 """
 
 from collections.abc import Iterable
@@ -177,10 +181,12 @@ class WifiDaemon(NamedTuple):
     on D-Bus, in that order, which is the one `wifi_scan` asks. ``interface``
     is the interface it would scan, the one asked for or the first the daemon
     lists, and None when the daemon has none by that name: iwd has none for an
-    interface it does not run as a station. ``takes_frequencies`` says whether
-    a scan of some frequencies sweeps those only: under wpa_supplicant it does,
-    and under iwd where the station has the debug interface that developer
-    mode (``iwd -E``) adds. Under NetworkManager it never does.
+    interface it does not run as a station. `wifi_scan` raises
+    `NoWifiInterface` for that one, and this is the way to ask first.
+    ``takes_frequencies`` says whether a scan of some frequencies sweeps those
+    only: under wpa_supplicant it does, and under iwd where the station has the
+    debug interface that developer mode (``iwd -E``) adds. Under NetworkManager
+    it never does.
     """
     name: str
     interface: str | None
@@ -203,6 +209,37 @@ class KernelBss(NamedTuple):
     on_channel: bool = False
 
 
+class NoWifiInterface(RuntimeError):
+    """The Wi-Fi daemon has no interface to scan with: none by the name asked
+    for, or, where no name was given, no Wi-Fi interface at all.
+
+    Raised by `wifi_scan` and `scan_access_points`. Both used to answer with no
+    access points, and that is what a street with no Wi-Fi on it answers: a
+    name typed wrong, or a card unplugged half way, read as a place where
+    nothing was heard, one scan after another. An empty list is a scan that
+    heard nothing, and is only returned where there was an interface to hear
+    with.
+
+    ``daemon`` is the daemon that was asked, as `WifiDaemon.name` has it, and
+    ``interface`` the name asked for, or None. The interface may well be there:
+    what the daemon lacks is one it runs, which for iwd is one it runs as a
+    station. `wifi_daemon` says beforehand whether it has one, and raises
+    nothing if it has not.
+
+    It is a RuntimeError, as the rest of what keeps a scan from being made is.
+    """
+
+    def __init__(self, daemon: str, interface: str | None = None) -> None:
+        super().__init__(daemon, interface)
+        self.daemon = daemon
+        self.interface = interface
+
+    def __str__(self) -> str:
+        if self.interface is None:
+            return f"{self.daemon} has no Wi-Fi interface to scan with"
+        return f"{self.daemon} has no Wi-Fi interface named {self.interface!r} to scan with"
+
+
 def scan_access_points(interface: str | None = None, fresh: bool = False) -> list[AccessPoint]:
     """
     Return the nearby Wi-Fi access points, strongest signal first, from the running
@@ -220,6 +257,8 @@ def scan_access_points(interface: str | None = None, fresh: bool = False) -> lis
     :param interface: limit to this wireless interface; None uses the first one
         the daemon lists, whichever daemon it is.
     :param fresh: trigger a new scan before reading the results.
+    :raises NoWifiInterface: as `wifi_scan` does, when the daemon has no such
+        interface. An empty list is a scan that heard nothing.
 
     """
     return wifi_scan(interface, fresh).access_points
@@ -254,6 +293,11 @@ def wifi_scan(
     :param frequencies: with ``fresh=True``, the frequencies to sweep.
     :raises ValueError: for ``frequencies`` without ``fresh=True``, empty, or
         holding anything that is not a frequency in MHz.
+    :raises NoWifiInterface: when the daemon has no interface by that name, or
+        none at all where no name is given. Nothing was scanned then, and an
+        empty list would say that a scan heard nothing.
+    :raises RuntimeError: when no Wi-Fi daemon is on D-Bus, or the one there
+        does not answer. `NoWifiInterface` is one of these.
 
     """
     chosen = _chosen(frequencies, fresh)
@@ -716,7 +760,8 @@ def _scan_iwd(conn, interface, fresh=False, frequencies=None):
     objects = _get_managed_objects(conn)
     station_path = _select_iwd_station(objects, interface)
     if station_path is None:
-        return WifiScan([], None)
+        # No station, no scan. It used to be a scan that heard nothing.
+        raise NoWifiInterface("iwd", interface)
     device = _prop(objects.get(station_path, {}).get(f"{_IWD}.Device", {}), "Name")
     heard, swept = {}, None
     if fresh:
@@ -875,7 +920,7 @@ def _scan_networkmanager(conn, interface, fresh=False):
         # together, so with two cards each access point was there twice.
         kernel = _kernel_scan_results(name) if name else {}
         return WifiScan(_strongest_first(_fill_from_kernel(found, kernel, monotonic())), swept)
-    return WifiScan([], None)
+    raise NoWifiInterface("NetworkManager", interface)
 
 
 def _nm_get_devices(conn):
@@ -995,7 +1040,7 @@ def _scan_wpa_supplicant(conn, interface, fresh=False, frequencies=None):
         ]
         # One interface, the one asked for or the first, as the other backends do.
         return WifiScan(_strongest_first(access_points), swept)
-    return WifiScan([], None)
+    raise NoWifiInterface("wpa_supplicant", interface)
 
 
 def _wpas_interface(conn, interface):
